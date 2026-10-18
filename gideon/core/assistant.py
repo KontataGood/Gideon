@@ -21,6 +21,24 @@ from gideon.tools.builtin.open_application import OpenApplicationTool
 
 from gideon.tools.builtin.process import ProcessTool
 
+from pathlib import Path
+
+def load_system_prompt() -> str:
+    project_root = Path(__file__).resolve().parents[2]
+    prompt_path = project_root / "config" / "system_prompt"
+
+    if not prompt_path.is_file():
+        raise FileNotFoundError(
+            f"System prompt file not found: {prompt_path}"
+        )
+
+    prompt = prompt_path.read_text(encoding="utf-8").strip()
+
+    if not prompt:
+        raise ValueError("System prompt file is empty.")
+
+    return prompt
+
 class Gideon:
     """
     Центральный объект ассистента.
@@ -94,10 +112,7 @@ class Gideon:
 
         # Context
         self.context = ContextManager(
-            system_prompt=(
-                "You are Gideon, a personal AI assistant. "
-                "Be concise, helpful and intelligent."
-            )
+            system_prompt=load_system_prompt()
         )
 
         # Agent

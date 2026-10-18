@@ -4,9 +4,14 @@ from typing import Any
 
 @dataclass(frozen=True)
 class ToolCall:
-    """
-    Запрос AI на выполнение инструмента.
-    """
+    """Один запрос AI на выполнение инструмента."""
 
     tool_name: str
     arguments: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ToolCallBatch:
+    """Набор вызовов инструментов из одного ответа AI."""
+
+    calls: list[ToolCall]

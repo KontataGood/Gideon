@@ -1,7 +1,7 @@
 from typing import Any
 
 from gideon.ai.client import AIClient
-from gideon.ai.tool_call import ToolCall
+from gideon.ai.tool_call import ToolCallBatch
 
 
 class AIManager:
@@ -14,8 +14,7 @@ class AIManager:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         think: bool = False,
-    ) -> str | ToolCall:
-
+    ) -> str | ToolCallBatch:
         return self._client.chat(
             messages=messages,
             tools=tools,

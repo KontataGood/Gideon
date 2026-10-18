@@ -3,10 +3,11 @@ from typing import Any
 from ollama import Client
 
 from gideon.ai.client import AIClient
-from gideon.ai.tool_call import ToolCall
+from gideon.ai.tool_call import ToolCall, ToolCallBatch
 
 
 class OllamaClient(AIClient):
+
     def __init__(
         self,
         model: str,
@@ -20,8 +21,7 @@ class OllamaClient(AIClient):
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         think: bool = False,
-    ) -> str | ToolCall:
-
+    ) -> str | ToolCallBatch:
         response = self._client.chat(
             model=self._model,
             messages=messages,
@@ -29,18 +29,32 @@ class OllamaClient(AIClient):
             think=think,
         )
 
-        print("\n=== OLLAMA RESPONSE ===")
-        print(response)
-        print("=======================\n")
-
         message = response["message"]
+        raw_calls = message.get("tool_calls") or []
 
-        if message.get("tool_calls"):
-            tool_call = message["tool_calls"][0]
+        if raw_calls:
+            calls = []
 
-            return ToolCall(
-                tool_name=tool_call["function"]["name"],
-                arguments=tool_call["function"]["arguments"],
-            )
+            for raw_call in raw_calls:
+                function = raw_call["function"]
+                name = function["name"]
+                arguments = function.get("arguments") or {}
 
-        return message.get("content", "")
+                if not isinstance(name, str) or not name:
+                    raise ValueError("AI returned an invalid tool name.")
+
+                if not isinstance(arguments, dict):
+                    raise ValueError(
+                        f"AI returned invalid arguments for tool '{name}'."
+                    )
+
+                calls.append(
+                    ToolCall(
+                        tool_name=name,
+                        arguments=arguments,
+                    )
+                )
+
+            return ToolCallBatch(calls=calls)
+
+        return message.get("content") or ""

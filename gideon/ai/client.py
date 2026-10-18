@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from typing import Any
 
-from gideon.ai.tool_call import ToolCall
+from gideon.ai.tool_call import ToolCallBatch
 
 
 class AIClient(ABC):
@@ -12,5 +12,5 @@ class AIClient(ABC):
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         think: bool = False,
-    ) -> str | ToolCall:
+    ) -> str | ToolCallBatch:
         raise NotImplementedError
