@@ -1,21 +1,21 @@
+import json
 from typing import Any
 
-from openai import OpenAI
-
 from gideon.ai.client import AIClient
-from gideon.ai.tool_call import ToolCall
+from gideon.ai.tool_call import ToolCall, ToolCallBatch
 
 
 class OpenAIClient(AIClient):
-    """
-    Клиент OpenAI для Gideon.
-    """
+    """Клиент OpenAI. Импорт SDK выполняется только при создании клиента."""
 
-    def __init__(
-        self,
-        api_key: str,
-        model: str,
-    ):
+    def __init__(self, api_key: str, model: str):
+        try:
+            from openai import OpenAI
+        except ImportError as error:
+            raise RuntimeError(
+                "Для OpenAIClient установите пакет 'openai'."
+            ) from error
+
         self._client = OpenAI(api_key=api_key)
         self._model = model
 
@@ -23,30 +23,32 @@ class OpenAIClient(AIClient):
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
-    ) -> str | ToolCall:
-
+        think: bool = False,
+    ) -> str | ToolCallBatch:
+        # Параметр think оставлен для совместимости общего интерфейса AIClient.
         response = self._client.responses.create(
             model=self._model,
             input=messages,
             tools=self._build_tools(tools),
         )
 
-        for item in response.output:
-            if item.type == "function_call":
-                return ToolCall(
-                    tool_name=item.name,
-                    arguments=self._parse_arguments(
-                        item.arguments
-                    ),
-                )
+        calls = [
+            ToolCall(
+                tool_name=item.name,
+                arguments=self._parse_arguments(item.arguments),
+            )
+            for item in response.output
+            if getattr(item, "type", None) == "function_call"
+        ]
+        if calls:
+            return ToolCallBatch(calls=calls)
 
-        return response.output_text
+        return response.output_text or ""
 
     @staticmethod
     def _build_tools(
         tools: list[dict[str, Any]] | None,
     ) -> list[dict[str, Any]]:
-
         if not tools:
             return []
 
@@ -61,10 +63,8 @@ class OpenAIClient(AIClient):
         ]
 
     @staticmethod
-    def _parse_arguments(
-        arguments: str,
-    ) -> dict[str, Any]:
-
-        import json
-
-        return json.loads(arguments)
+    def _parse_arguments(arguments: str | dict[str, Any]) -> dict[str, Any]:
+        parsed = json.loads(arguments) if isinstance(arguments, str) else arguments
+        if not isinstance(parsed, dict):
+            raise ValueError("AI returned invalid tool arguments: expected an object.")
+        return parsed

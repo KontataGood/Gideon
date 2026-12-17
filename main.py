@@ -1,48 +1,54 @@
+import logging
+
 from dotenv import load_dotenv
 
 from gideon.core.assistant import Gideon
 
 
-def main():
+logger = logging.getLogger("gideon")
+
+
+def main() -> int:
     load_dotenv()
+    gideon = None
 
-    gideon = Gideon()
-    gideon.start()
+    try:
+        gideon = Gideon()
+        gideon.start()
+        print("\nType 'exit' or 'quit' to stop.\n")
 
-    print()
-    print("Type 'exit' or 'quit' to stop.")
-    print()
-
-    while gideon.running:
-        try:
-            user_input = input("You: ").strip()
+        while gideon.running:
+            try:
+                user_input = input("You: ").strip()
+            except EOFError:
+                break
 
             if not user_input:
                 continue
-
             if user_input.lower() in {"exit", "quit"}:
                 break
 
-            response = gideon.agent.process(user_input)
+            try:
+                response = gideon.agent.process(user_input)
+                print(f"Gideon: {response}\n")
+            except Exception:
+                logger.exception("Failed to process user request.")
+                print("Gideon: Произошла ошибка при обработке запроса. Подробности записаны в журнал.")
+    except KeyboardInterrupt:
+        print()
+    except Exception:
+        logger.exception("Gideon failed to start or run.")
+        return 1
+    finally:
+        if gideon is not None:
+            gideon.stop()
 
-            print(f"Gideon: {response}")
-            print()
-
-        except KeyboardInterrupt:
-            print("\n")
-            break
-
-
-
-
-        except Exception:
-
-            import traceback
-
-            traceback.print_exc()
-
-    gideon.stop()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    raise SystemExit(main())

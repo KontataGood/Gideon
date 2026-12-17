@@ -1,32 +1,28 @@
 from typing import Any
 
 from gideon.ai.client import AIClient
-from gideon.ai.tool_call import ToolCall
+from gideon.ai.tool_call import ToolCall, ToolCallBatch
 
 
 class MockAIClient(AIClient):
-    """
-    Тестовый AI-клиент.
-    """
+    """Тестовый AI-клиент с тем же контрактом, что и реальные клиенты."""
 
     def chat(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
-    ) -> str | ToolCall:
-
+        think: bool = False,
+    ) -> str | ToolCallBatch:
         if not messages:
             return "No messages received."
 
-        last_message = messages[-1]
-        text = last_message.get("content", "")
-
+        text = messages[-1].get("content", "")
         if text == "test_tool":
-            return ToolCall(
-                tool_name="test",
-                arguments={
-                    "message": "Hello from Mock AI"
-                },
-            )
+            return ToolCallBatch(calls=[
+                ToolCall(
+                    tool_name="test",
+                    arguments={"message": "Hello from Mock AI"},
+                )
+            ])
 
         return f"Mock AI received: {text}"

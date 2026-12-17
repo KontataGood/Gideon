@@ -1,6 +1,7 @@
 import os
 import shutil
 import subprocess
+from urllib.parse import urlsplit
 from pathlib import Path
 
 from gideon.platforms.base import Platform
@@ -56,48 +57,46 @@ class WindowsPlatform(Platform):
         self,
         application: str,
     ) -> Path | None:
-        target = self._normalize_application_name(application)
+        """Find an executable using bounded, predictable filesystem checks.
 
-        # Каталоги, в которых часто устанавливаются приложения.
+        Avoid recursive scans of Program Files and user profile directories:
+        those trees can contain hundreds of thousands of files.
+        """
+        app_name = Path(application).stem
         roots = [
-            Path(os.environ.get("APPDATA", "")),
             Path(os.environ.get("LOCALAPPDATA", "")),
+            Path(os.environ.get("APPDATA", "")),
             Path(os.environ.get("ProgramFiles", r"C:\Program Files")),
-            Path(
-                os.environ.get(
-                    "ProgramFiles(x86)",
-                    r"C:\Program Files (x86)",
-                )
-            ),
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")),
         ]
 
-        # Сначала проверяем известные стандартные пути.
-        candidates = [
-            Path(os.environ.get("APPDATA", ""))
-            / "Telegram Desktop"
-            / "Telegram.exe",
-            Path(os.environ.get("LOCALAPPDATA", ""))
-            / application
-            / f"{application}.exe",
-        ]
+        candidates: list[Path] = []
+        for root in roots:
+            if not str(root):
+                continue
+            # Common layouts: <root>/<app>.exe and <root>/<app>/<app>.exe.
+            candidates.extend((
+                root / f"{app_name}.exe",
+                root / app_name / f"{app_name}.exe",
+            ))
+
+        # A few well-known applications use non-standard installation paths.
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            candidates.append(
+                Path(local_app_data) / "Programs" / app_name / f"{app_name}.exe"
+            )
+        app_data = os.environ.get("APPDATA")
+        if app_data and self._normalize_application_name(application) == "telegram":
+            candidates.append(
+                Path(app_data) / "Telegram Desktop" / "Telegram.exe"
+            )
 
         for candidate in candidates:
-            if candidate.is_file():
-                return candidate
-
-        # Затем ищем совпадение по имени EXE.
-        for root in roots:
-            if not str(root) or not root.is_dir():
-                continue
-
             try:
-                for candidate in root.rglob("*.exe"):
-                    if (
-                        self._normalize_application_name(candidate.stem)
-                        == target
-                    ):
-                        return candidate
-            except (OSError, PermissionError):
+                if candidate.is_file():
+                    return candidate
+            except OSError:
                 continue
 
         return None
@@ -161,36 +160,73 @@ class WindowsPlatform(Platform):
             .replace("_", "")
         )
 
-    def is_process_running(self, process: str) -> bool:
-        process = Path(process.strip()).name
+    @staticmethod
+    def _validate_process_name(process: str) -> str:
+        if not isinstance(process, str) or not process.strip():
+            raise ValueError("Process name cannot be empty.")
+
+        process = process.strip()
+        if "/" in process or "\\" in process or any(char in process for char in "*?\"<>|"):
+            raise ValueError("Provide a process name, not a path or wildcard.")
 
         if not process.lower().endswith(".exe"):
             process += ".exe"
 
+        return process
+
+    def is_process_running(self, process: str) -> bool:
+        process = self._validate_process_name(process)
         result = subprocess.run(
-            ["tasklist", "/FI", f"IMAGENAME eq {process}"],
+            ["tasklist", "/FI", f"IMAGENAME eq {process}", "/FO", "CSV", "/NH"],
             capture_output=True,
             text=True,
             check=False,
+            timeout=15,
         )
 
-        return process.lower() in result.stdout.lower()
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.strip() or "Could not query running processes.")
+
+        import csv
+        from io import StringIO
+
+        rows = csv.reader(StringIO(result.stdout))
+        return any(row and row[0].lower() == process.lower() for row in rows)
 
     def stop_process(self, process: str) -> None:
-        process = Path(process.strip()).name
+        process = self._validate_process_name(process)
 
-        if not process.lower().endswith(".exe"):
-            process += ".exe"
+        if not self.is_process_running(process):
+            raise ProcessLookupError(f"Process is not running: {process}")
 
-        subprocess.run(
+        result = subprocess.run(
             ["taskkill", "/IM", process, "/F"],
             capture_output=True,
             text=True,
             check=False,
+            timeout=30,
         )
+
+        if result.returncode != 0:
+            details = result.stderr.strip() or result.stdout.strip()
+            raise RuntimeError(details or f"Could not stop process: {process}")
+
+        if self.is_process_running(process):
+            raise RuntimeError(f"Process is still running after stop request: {process}")
 
     def open_url(self, url: str) -> None:
         import webbrowser
 
+        url = self._validate_url(url)
         if not webbrowser.open(url):
             raise RuntimeError(f"Could not open URL: {url}")
+
+    @staticmethod
+    def _validate_url(url: str) -> str:
+        if not isinstance(url, str) or not url.strip():
+            raise ValueError("URL cannot be empty.")
+        url = url.strip()
+        parsed = urlsplit(url)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("Only absolute HTTP and HTTPS URLs are supported.")
+        return url

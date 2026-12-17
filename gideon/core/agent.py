@@ -1,6 +1,11 @@
+import logging
+
 from gideon.ai.context import ContextManager
 from gideon.ai.tool_call import ToolCall, ToolCallBatch
 from gideon.core.request_router import RequestRouter, RequestType
+
+
+logger = logging.getLogger(__name__)
 
 
 class Agent:
@@ -62,20 +67,18 @@ class Agent:
                 raise TypeError(
                     f"Unsupported AI response type: {type(response).__name__}"
                 )
-            print(
-                "[DEBUG] AI requested tools:",
-                [
-                    {
-                        "name": call.tool_name,
-                        "arguments": call.arguments,
-                    }
-                    for call in response.calls
-                ],
-            )
-
             if not response.calls:
                 raise ValueError("AI returned an empty tool call batch.")
 
+            for call in response.calls:
+                if not isinstance(call, ToolCall):
+                    raise TypeError("AI returned an invalid tool call entry.")
+                if not isinstance(call.tool_name, str) or not call.tool_name.strip():
+                    raise ValueError("AI returned a tool call with an invalid name.")
+                if not isinstance(call.arguments, dict):
+                    raise TypeError("AI tool call arguments must be an object.")
+
+            logger.debug("AI requested %d tool call(s).", len(response.calls))
             self._context.add_tool_calls(response.calls)
 
             for call in response.calls:

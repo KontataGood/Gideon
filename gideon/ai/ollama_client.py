@@ -1,9 +1,11 @@
 from typing import Any
 
-from ollama import Client
-
 from gideon.ai.client import AIClient
 from gideon.ai.tool_call import ToolCall, ToolCallBatch
+
+
+# Kept patchable for tests; the SDK itself is imported only when needed.
+Client = None
 
 
 class OllamaClient(AIClient):
@@ -13,8 +15,23 @@ class OllamaClient(AIClient):
         model: str,
         host: str = "http://localhost:11434",
     ):
-        self._model = model
-        self._client = Client(host=host)
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("Ollama model name must be a non-empty string.")
+        if not isinstance(host, str) or not host.strip():
+            raise ValueError("Ollama host must be a non-empty string.")
+
+        client_class = Client
+        if client_class is None:
+            try:
+                from ollama import Client as client_class
+            except ImportError as error:
+                raise RuntimeError(
+                    "Ollama support is unavailable. Install dependencies with "
+                    "'pip install -r requirements.txt'."
+                ) from error
+
+        self._model = model.strip()
+        self._client = client_class(host=host.strip())
 
     def chat(
         self,

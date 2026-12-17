@@ -211,3 +211,19 @@ def test_agent_stops_after_max_tool_rounds(context):
         agent.process("Вычисли 2 + 2.")
 
     assert len(ai.calls) == 5
+
+def test_agent_rejects_invalid_tool_call_entry(context):
+    ai = FakeAI([ToolCallBatch(calls=[object()])])
+    agent = create_agent(ai, FakeToolExecutor(), context)
+
+    with pytest.raises(TypeError, match="invalid tool call entry"):
+        agent.process("Вызови инструмент.")
+
+
+def test_agent_rejects_non_object_tool_arguments(context):
+    invalid_call = ToolCall(tool_name="calculator", arguments=None)
+    ai = FakeAI([ToolCallBatch(calls=[invalid_call])])
+    agent = create_agent(ai, FakeToolExecutor(), context)
+
+    with pytest.raises(TypeError, match="arguments must be an object"):
+        agent.process("Вызови инструмент.")

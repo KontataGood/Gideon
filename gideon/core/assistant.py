@@ -58,6 +58,24 @@ class Gideon:
             "config/config.json"
         )
 
+        provider = self.config.get("ai.provider", "ollama")
+        model = self.config.get("ai.model", "qwen3:4b")
+        max_context_messages = self.config.get("assistant.max_context_messages", 50)
+
+        if not isinstance(provider, str) or not provider.strip():
+            raise ValueError("Configuration 'ai.provider' must be a non-empty string.")
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("Configuration 'ai.model' must be a non-empty string.")
+        if (
+            not isinstance(max_context_messages, int)
+            or isinstance(max_context_messages, bool)
+            or max_context_messages < 2
+        ):
+            raise ValueError(
+                "Configuration 'assistant.max_context_messages' "
+                "must be an integer greater than or equal to 2."
+            )
+
         # Platform
         self.platform = PlatformFactory.create()
 
@@ -87,17 +105,9 @@ class Gideon:
         )
 
         # AI
-        provider = self.config.get(
-            "ai.provider",
-            "mock",
-        )
-
-        model = self.config.get(
-            "ai.model",
-            "test",
-        )
-
-        self.ai = AIManager(
+        # Позволяем передать готовый AI-клиент или AIManager
+        # (например, в тестах или при программной настройке ассистента).
+        self.ai = ai if ai is not None else AIManager(
             AIFactory.create_client(
                 provider=provider,
                 model=model,
@@ -112,7 +122,8 @@ class Gideon:
 
         # Context
         self.context = ContextManager(
-            system_prompt=load_system_prompt()
+            system_prompt=load_system_prompt(),
+            max_messages=max_context_messages,
         )
 
         # Agent

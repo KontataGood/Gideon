@@ -106,3 +106,36 @@ def test_failed_tool_publishes_failed_event(setup_executor):
         EventType.TOOL_STARTED,
         EventType.TOOL_FAILED,
     ]
+
+def test_execute_rejects_missing_required_argument(setup_executor):
+    executor, event_bus, _ = setup_executor
+
+    with pytest.raises(ValueError, match="Missing required"):
+        executor.execute("dummy")
+
+    event_bus.publish.assert_not_called()
+
+
+def test_execute_rejects_wrong_argument_type(setup_executor):
+    executor, event_bus, _ = setup_executor
+
+    with pytest.raises(TypeError, match="must be of type string"):
+        executor.execute("dummy", message=123)
+
+    event_bus.publish.assert_not_called()
+
+
+def test_execute_rejects_unexpected_argument_when_schema_disallows_it(setup_executor):
+    executor, event_bus, registry = setup_executor
+
+    class StrictTool(DummyTool):
+        @property
+        def name(self):
+            return "strict"
+
+    registry.register(StrictTool())
+
+    with pytest.raises(ValueError, match="Unexpected tool argument"):
+        executor.execute("strict", message="hello", extra=True)
+
+    event_bus.publish.assert_not_called()

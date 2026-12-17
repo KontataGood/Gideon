@@ -16,7 +16,7 @@ class ProcessTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Checks whether a process is running or stops a running process."
+            "Checks a process or stops all running processes matching its exact name."
         )
 
     @property
@@ -34,7 +34,7 @@ class ProcessTool(Tool):
                 "process": {
                     "type": "string",
                     "description": (
-                        "Process name, for example Steam.exe."
+                        "Exact process image/name, for example Steam.exe. Stop affects all matching instances."
                     ),
                 },
             },
@@ -56,7 +56,7 @@ class ProcessTool(Tool):
         if action == "stop":
             self._platform.stop_process(process)
 
-            return f"Stopped process: {process}"
+            return f"Stopped all matching process instances: {process}"
 
         raise ValueError(
             f"Unsupported process action: {action}"
