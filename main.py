@@ -4,6 +4,7 @@ from dotenv import load_dotenv
 
 from gideon.core.assistant import Gideon
 from gideon.tools.executor import ToolPermissionDenied
+from gideon.tools.limits import ToolLimitError
 
 
 logger = logging.getLogger("gideon")
@@ -32,6 +33,8 @@ def main() -> int:
             try:
                 response = gideon.agent.process(user_input)
                 print(f"Gideon: {response}\n")
+            except ToolLimitError:
+                print("Gideon: Превышен лимит вычислений или размера запроса.")
             except ToolPermissionDenied:
                 print("Gideon: Действие не подтверждено. Выполнение отменено.")
             except Exception:

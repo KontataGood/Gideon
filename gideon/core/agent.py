@@ -5,6 +5,7 @@ from gideon.ai.context import ContextManager
 from gideon.ai.tool_call import ToolCall, ToolCallBatch
 from gideon.core.request_router import RequestRouter, RequestType
 from gideon.tools.executor import ToolPermissionDenied
+from gideon.tools.limits import MAX_CALLS, ToolLimitError, check_batch
 
 
 logger = logging.getLogger(__name__)
@@ -81,6 +82,8 @@ class Agent:
             if not response.calls:
                 raise ValueError("AI returned an empty tool call batch.")
 
+            if len(response.calls) > MAX_CALLS:
+                raise ToolLimitError("Tool call count limit exceeded.")
             for call in response.calls:
                 if not isinstance(call, ToolCall):
                     raise TypeError("AI returned an invalid tool call entry.")
@@ -90,6 +93,7 @@ class Agent:
                     raise TypeError("AI tool call arguments must be an object.")
 
             logger.debug("AI requested %d tool call(s).", len(response.calls))
+            check_batch((call.tool_name, call.arguments) for call in response.calls)
             calls = deepcopy(response.calls)
             execute_batch = getattr(self._tool_executor, "execute_ai_batch", None)
             if execute_batch is None:

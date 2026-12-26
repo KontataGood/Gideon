@@ -7,6 +7,7 @@ from gideon.core.event import Event
 from gideon.core.event_type import EventType
 from gideon.tools.builtin.calculator import CalculatorTool
 from gideon.tools.registry import ToolRegistry
+from gideon.tools.limits import check_batch
 
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,9 @@ class ToolExecutor:
 
     def _execute_batch(self, source, calls):
         # Resolve every tool before asking for consent or publishing events.
+        if not isinstance(calls, (list, tuple)):
+            raise TypeError("Tool calls must be a sequence.")
+        check_batch(calls)
         prepared = []
         for name, arguments in calls:
             if not isinstance(name, str) or not name.strip():
@@ -47,6 +51,12 @@ class ToolExecutor:
             snapshot = deepcopy(arguments)
             self._validate_arguments(tool.parameters, snapshot)
             prepared.append((tool, name, snapshot))
+
+        # Check bounded pure calculations before a mixed batch can cause effects.
+        if any(type(tool) is not CalculatorTool for tool, _, _ in prepared):
+            for tool, _, snapshot in prepared:
+                if type(tool) is CalculatorTool:
+                    tool.execute(**snapshot)
 
         for tool, name, snapshot in prepared:
             if type(tool) is CalculatorTool:

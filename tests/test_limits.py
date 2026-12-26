@@ -85,3 +85,34 @@ def test_cli_recovers_after_limit(system, monkeypatch, capsys):
     ai.chat.assert_not_called()
     confirm.assert_not_called()
     assert not platform.mock_calls
+
+
+def test_text_budget_is_shared_between_calls(system):
+    app, _, confirm, platform, events = system
+    # 2 * (16 name + 11 key + 8165 argument) = 16384 characters.
+    call = ("open_application", {"application": "x" * 8165})
+    extra = ("open_application", {"application": "x" * 8166})
+    with pytest.raises(ValueError, match="limit"):
+        app.tool_executor.execute_ai_batch([call, extra])
+    assert not platform.mock_calls and not events
+    confirm.assert_not_called()
+    app.tool_executor.execute_ai_batch([call, call])
+    assert platform.open_application.call_count == 2
+
+
+def test_ast_guard_precedes_evaluation(monkeypatch):
+    evaluate = Mock(return_value=0)
+    monkeypatch.setattr(CalculatorTool, "_evaluate", evaluate)
+    with pytest.raises(ValueError, match="limit"):
+        CalculatorTool().execute(expression="+".join(["1"] * 23))
+    evaluate.assert_not_called()
+
+
+def test_payload_guard_precedes_agent_copy(system, monkeypatch):
+    app, ai, _, _, _ = system
+    copy = Mock(side_effect=AssertionError("oversized request copied"))
+    monkeypatch.setattr("gideon.core.agent.deepcopy", copy)
+    ai.chat.return_value = ToolCallBatch([ToolCall("calculator", {"expression": ["1"] * 513})])
+    with pytest.raises(ValueError, match="limit"):
+        app.agent.process("test")
+    copy.assert_not_called()
