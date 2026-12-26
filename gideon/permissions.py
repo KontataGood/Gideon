@@ -4,7 +4,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
-from math import isfinite
+from math import ceil, isfinite
 from threading import Lock
 from time import monotonic
 
@@ -88,6 +88,16 @@ class LocalPermissions:
     def revoke(self, scope: Scope) -> None:
         with self._lock:
             self._grants.pop(scope, None)
+
+    def active(self) -> tuple[tuple[Scope, int], ...]:
+        """Trusted local display only. Never use this snapshot for authorization."""
+        with self._lock:
+            now = self._clock()
+            return tuple(
+                (scope, ceil(grant.expires_at - now))
+                for scope, grant in self._grants.items()
+                if now < grant.expires_at
+            )
 
     def prepare(
         self, scope: Scope, confirm: Callable[[], bool] | None = None,
