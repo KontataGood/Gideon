@@ -12,3 +12,17 @@ git diff --check
 В Windows используйте соответствующий интерпретатор Scripts/python.exe. Проверенная конфигурация Linux использовала pytest 9.2.0, ollama 0.6.5 и python-dotenv 1.2.5. Не подключайте .venv из Autom Task.
 
 Для восстановления инкрементального bundle нужен клон с исходным коммитом из STAGE0.md. В чистом клоне выполните git bundle verify ../Gideon-stage0.bundle и git fetch ../Gideon-stage0.bundle refs/heads/refactor/router-stage0, затем git switch -c review-gideon FETCH_HEAD. Патч альтернативно применяется через git am в новой ветке от исходного коммита.
+
+## Управление разрешениями в процессе
+
+PermissionConsole(manager, ask_local) обслуживает один доверенный локальный канал. Вызывайте manage_once() из независимой панели администратора. Метод сам читает команду из ask_local и возвращает строку для показа только там же. Не передавайте stdin чата, результат модели, сеть, файл или буфер обмена. В штатном main.py канал не установлен. Автоматической привязки к реальной платформе нет.
+
+Грамматика ввода для доверенной панели
+
+```text
+list
+grant <direct|ai> <инструмент> <операция> <секунды> <точное имя>
+revoke <direct|ai> <инструмент> <операция> <точное имя>
+```
+
+Поддерживаются process check, process stop и open_application open. Срок от 1 до 300 секунд. Команда grant запрашивает отдельный одноразовый ответ. Для интеграционного теста в Gideon передаются permissions=manager и confirm_tool=console.confirm вместе, с fake platform. Полный пример в tests/test_permission_console.py. Не подключайте confirm отдельно от менеджера.
