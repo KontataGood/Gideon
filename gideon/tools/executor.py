@@ -4,6 +4,7 @@ from copy import deepcopy
 from typing import Any
 
 from gideon.core.event import Event
+from gideon.core.outcome import tool_invocation
 from gideon.core.request_control import RequestCancelled, RequestTimedOut, checkpoint
 from gideon.core.event_type import EventType
 from gideon.journal import Action, DecisionJournal, Reason
@@ -164,13 +165,21 @@ class ToolExecutor:
             if permit is not None and not permit.consume():
                 self._record(tool, kwargs, Reason.STALE)
                 raise ToolPermissionDenied("Permission expired or revoked.")
-            result = tool.execute(**kwargs)
+            with tool_invocation(pure=type(tool) is CalculatorTool):
+                result = tool.execute(**kwargs)
         except Exception as error:
-            if not isinstance(error, (RequestCancelled, RequestTimedOut)):
-                logger.exception("Tool execution failed: %s", tool_name)
+            if isinstance(error, RequestCancelled):
+                code = "cancelled"
+            elif isinstance(error, RequestTimedOut):
+                code = "deadline"
+            elif isinstance(error, ToolPermissionDenied):
+                code = "denied"
+            else:
+                code = "tool_failed"
+                logger.error("Tool execution failed.")
             self._event_bus.publish(Event(
                 type=EventType.TOOL_FAILED,
-                data={"tool": tool_name, "error": str(error)},
+                data={"tool": tool_name, "error": code},
             ))
             raise
 

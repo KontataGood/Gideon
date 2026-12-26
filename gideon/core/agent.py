@@ -4,7 +4,11 @@ from threading import Lock
 
 from gideon.ai.context import ContextManager
 from gideon.ai.tool_call import ToolCall, ToolCallBatch
-from gideon.core.request_control import RequestControl, checkpoint, request_scope
+from gideon.ai.transport import ProviderError, ProviderTimeout
+from gideon.core.outcome import Outcome, track_request
+from gideon.core.request_control import (
+    RequestCancelled, RequestControl, RequestTimedOut, checkpoint, request_scope,
+)
 from gideon.core.request_router import RequestRouter, RequestType
 from gideon.tools.executor import ToolPermissionDenied
 from gideon.tools.limits import MAX_CALLS, ToolLimitError, check_batch
@@ -48,6 +52,31 @@ class Agent:
         finally:
             with self._lock:
                 self._active = None
+
+    def process_result(
+        self, text: str, *, control: RequestControl | None = None,
+    ) -> tuple[str | None, Outcome]:
+        """Return display text separately from the metadata-only outcome."""
+        with track_request() as progress:
+            try:
+                reply = self.process(text, control=control)
+            except RequestCancelled:
+                reason = "cancelled"
+            except RequestTimedOut:
+                reason = "deadline"
+            except ProviderTimeout:
+                reason = "provider_timeout"
+            except ProviderError:
+                reason = "provider_failure"
+            except ToolPermissionDenied:
+                reason = "denied"
+            except ToolLimitError:
+                reason = "limit"
+            except Exception:
+                reason = "tool_error" if progress.failed_tool else "request_error"
+            else:
+                return reply, progress.finish("ok")
+            return None, progress.finish(reason)
 
     def _process(self, text: str) -> str:
         self._context.add_user_message(text)

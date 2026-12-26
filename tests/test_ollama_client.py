@@ -10,8 +10,11 @@ class FakeOllamaClient:
     response = None
     last_request = None
 
-    def __init__(self, host):
+    def __init__(self, host, *, timeout, follow_redirects):
         self.host = host
+
+    def close(self):
+        self.host = None
 
     def chat(self, **kwargs):
         FakeOllamaClient.last_request = kwargs

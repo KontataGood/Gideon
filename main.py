@@ -3,9 +3,17 @@ import logging
 from dotenv import load_dotenv
 
 from gideon.core.assistant import Gideon
-from gideon.core.request_control import RequestCancelled, RequestTimedOut
-from gideon.tools.executor import ToolPermissionDenied
-from gideon.tools.limits import ToolLimitError
+
+
+_MESSAGES = {
+    "cancelled": "Запрос отменён.",
+    "deadline": "Время ожидания истекло.",
+    "provider_timeout": "Модель не ответила вовремя.",
+    "provider_failure": "Ошибка обращения к модели.",
+    "limit": "Превышен лимит вычислений или размера запроса.",
+    "denied": "Действие не подтверждено. Выполнение отменено.",
+    "tool_error": "Ошибка инструмента.",
+}
 
 
 logger = logging.getLogger("gideon")
@@ -32,20 +40,17 @@ def main() -> int:
             if user_input.lower() in {"exit", "quit"}:
                 break
 
-            try:
-                response = gideon.agent.process(user_input)
+            response, outcome = gideon.agent.process_result(user_input)
+            if outcome.status == "success":
                 print(f"Gideon: {response}\n")
-            except RequestCancelled:
-                print("Gideon: Запрос отменён. Проверьте уже выполненные действия.")
-            except RequestTimedOut:
-                print("Gideon: Время ожидания истекло. Проверьте уже выполненные действия.")
-            except ToolLimitError:
-                print("Gideon: Превышен лимит вычислений или размера запроса.")
-            except ToolPermissionDenied:
-                print("Gideon: Действие не подтверждено. Выполнение отменено.")
-            except Exception:
-                logger.exception("Failed to process user request.")
-                print("Gideon: Произошла ошибка при обработке запроса. Подробности записаны в журнал.")
+                continue
+
+            logger.warning("Request stopped: %s (%s)", outcome.reason, outcome.status)
+            print("Gideon:", _MESSAGES.get(outcome.reason, "Ошибка обработки запроса."))
+            if outcome.completed or outcome.uncertain:
+                print(f"Завершено вызовов: {outcome.completed}. "
+                      f"Неизвестен результат: {outcome.uncertain}. "
+                      "Проверьте действия перед повтором.")
     except KeyboardInterrupt:
         print()
     except Exception:
