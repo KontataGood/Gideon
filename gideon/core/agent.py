@@ -12,7 +12,7 @@ from gideon.core.request_control import (
     RequestCancelled, RequestControl, RequestTimedOut, checkpoint, request_scope,
 )
 from gideon.core.request_router import RequestRouter, RequestType
-from gideon.tools.executor import ToolPermissionDenied
+from gideon.tools.executor import EffectBusy, ToolPermissionDenied
 from gideon.tools.limits import MAX_CALLS, ToolLimitError, check_batch
 
 
@@ -40,6 +40,14 @@ class Agent:
         self._lock = Lock()
         self._active: RequestControl | None = None
 
+    @property
+    def conversation_key(self) -> int:
+        return id(self._context)
+
+    @property
+    def request_timeout(self) -> float | None:
+        return self._timeouts.request_seconds
+
     def cancel_current(self) -> None:
         with self._lock:
             if self._active is not None:
@@ -60,6 +68,7 @@ class Agent:
 
     def process_result(
         self, text: str, *, control: RequestControl | None = None,
+        request_id: str | None = None,
     ) -> tuple[str | None, Outcome]:
         """Return display text separately from the metadata-only outcome."""
         with track_request() as progress:
@@ -74,6 +83,8 @@ class Agent:
                 reason = "provider_timeout"
             except ProviderError:
                 reason = "provider_failure"
+            except EffectBusy:
+                reason = "busy"
             except ToolPermissionDenied:
                 reason = "denied"
             except ToolLimitError:
@@ -83,7 +94,7 @@ class Agent:
             else:
                 reason = "ok"
             outcome = progress.finish(reason)
-            request_finished(outcome)
+            request_finished(outcome, request_id)
             return reply, outcome
 
     def _process(self, text: str) -> str:

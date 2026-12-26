@@ -1,0 +1,153 @@
+"""Opt-in bounded execution for independent conversations."""
+
+from collections import OrderedDict
+from collections.abc import Callable
+from contextvars import Context
+from dataclasses import dataclass, field
+from threading import Condition, Event, Thread, current_thread
+from time import monotonic
+from uuid import uuid4
+
+from gideon.core.agent import Agent
+from gideon.core.outcome import Outcome
+from gideon.core.request_control import RequestControl
+
+
+class Rejected(RuntimeError):
+    """No work accepted. Codes are busy, overflow or closed."""
+
+
+def _wait_limit(timeout: float) -> None:
+    if type(timeout) not in (int, float) or not 0 <= timeout <= 3600:
+        raise ValueError("Expected a wait from 0 to 3600 seconds.")
+
+
+class Ticket:
+    def __init__(self):
+        self._id = uuid4().hex
+        self._ready = Event()
+        self._result: tuple[str | None, Outcome] | None = None
+
+    @property
+    def request_id(self) -> str:
+        return self._id
+
+    def result(self, *, timeout: float = 0) -> tuple[str | None, Outcome]:
+        """A wait timeout never resubmits or cancels the request."""
+        _wait_limit(timeout)
+        if not self._ready.wait(timeout):
+            raise TimeoutError("Request still pending.")
+        assert self._result is not None
+        return self._result
+
+    def _finish(self, result: tuple[str | None, Outcome]) -> None:
+        self._result = result
+        self._ready.set()
+
+
+@dataclass(repr=False)
+class _Job:
+    agent: Agent
+    text: str
+    control: RequestControl
+    ticket: Ticket = field(default_factory=Ticket)
+
+
+class RequestQueue:
+    """One owner must stop this queue before releasing its agents."""
+
+    def __init__(
+        self, *, workers: int = 2, capacity: int = 8,
+        clock: Callable[[], float] = monotonic,
+    ):
+        if type(workers) is not int or not 1 <= workers <= 8:
+            raise ValueError("Expected 1 to 8 workers.")
+        if type(capacity) is not int or not 0 <= capacity <= 128:
+            raise ValueError("Expected 0 to 128 waiting slots.")
+        self._clock = clock
+        self._limit = workers + capacity
+        self._condition = Condition()
+        self._waiting: OrderedDict[str, _Job] = OrderedDict()
+        self._running: dict[str, _Job] = {}
+        self._closed = False
+        self._workers: list[Thread] = []
+        self._count = workers
+
+    def submit(self, agent: Agent, text: str, *, timeout: float | None = None) -> Ticket:
+        if not isinstance(agent, Agent) or type(text) is not str:
+            raise TypeError("Expected an Agent and text.")
+        if timeout is not None and (type(timeout) not in (int, float) or not 0 < timeout <= 3600):
+            raise ValueError("Expected a positive timeout up to 3600 seconds.")
+        with self._condition:
+            if self._closed:
+                raise Rejected("closed")
+            jobs = (*self._running.values(), *self._waiting.values())
+            if any(j.agent.conversation_key == agent.conversation_key for j in jobs):
+                raise Rejected("busy")
+            if len(jobs) >= self._limit:
+                raise Rejected("overflow")
+            if not self._workers:
+                try:
+                    for _ in range(self._count):
+                        worker = Thread(target=self._work, name="gideon-request", daemon=False)
+                        worker.start()
+                        self._workers.append(worker)
+                except BaseException:
+                    self._closed = True
+                    self._condition.notify_all()
+                    raise
+            limits = (timeout, agent.request_timeout)
+            budget = min((v for v in limits if v is not None), default=None)
+            job = _Job(agent, text, RequestControl(timeout=budget, clock=self._clock))
+            self._waiting[job.ticket.request_id] = job
+            self._condition.notify()
+            return job.ticket
+
+    def cancel(self, request_id: str) -> bool:
+        with self._condition:
+            job = self._waiting.pop(request_id, None)
+            if job is not None:
+                job.control.cancel()
+                job.ticket._finish((None, Outcome("failed", "cancelled", 0, 0)))
+                return True
+            job = self._running.get(request_id)
+            if job is None:
+                return False
+            job.control.cancel()
+            return True
+
+    def _work(self) -> None:
+        while True:
+            with self._condition:
+                self._condition.wait_for(lambda: self._closed or self._waiting)
+                if self._closed:
+                    return
+                key, job = self._waiting.popitem(last=False)
+                self._running[key] = job
+            try:
+                result = Context().run(
+                    job.agent.process_result, job.text, control=job.control,
+                    request_id=job.ticket.request_id,
+                )
+            except Exception:
+                result = (None, Outcome("failed", "request_error", 0, 0))
+            with self._condition:
+                del self._running[key]
+                job.ticket._finish(result)
+            del job, result
+
+    def stop(self, *, timeout: float = 0) -> bool:
+        """Close admission, signal every active request and join within one budget."""
+        _wait_limit(timeout)
+        end = monotonic() + timeout
+        with self._condition:
+            self._closed = True
+            for key in tuple(self._waiting):
+                self.cancel(key)
+            for job in self._running.values():
+                job.control.cancel()
+            self._condition.notify_all()
+        for worker in self._workers:
+            if worker is not current_thread():
+                worker.join(max(0, end - monotonic()))
+        return all(not worker.is_alive() for worker in self._workers)
