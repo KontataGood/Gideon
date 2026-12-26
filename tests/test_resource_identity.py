@@ -27,8 +27,9 @@ class FakePlatform:
 
     def apply(self, approval):
         # Single-threaded substitute for a pinned native object.
-        if approval is not None and approval.consume():
-            self.effects.append(self.target)
+        pinned = self.target
+        if approval is not None and approval.consume(approval.scope, pinned):
+            self.effects.append(pinned)
 
 
 @pytest.fixture
@@ -157,3 +158,61 @@ def test_no_grant_no_ai_and_no_replay(rig):
     platform.apply(approval)
     platform.apply(approval)
     assert platform.effects == [WINDOW]
+
+
+@pytest.mark.parametrize("target, scope", [(APP, OPEN), (PROCESS, STOP), (WINDOW, STOP)])
+def test_exact_pinned_target(rig, target, scope):
+    grants, platform, _, guard, _ = rig
+    platform.target = target
+    grants.grant(scope, 10)
+    platform.apply(guard.prepare(scope))
+    assert platform.effects == [target]
+
+
+@pytest.mark.parametrize("failure", ["resolver", "session", "confirm", "lost", "truthy"])
+def test_adapter_failures_deny(rig, failure):
+    grants, platform, channel, guard, _ = rig
+    grants.grant(STOP, 10)
+    if failure == "resolver":
+        platform.resolve = Mock(side_effect=OSError())
+    elif failure == "session":
+        channel.session.side_effect = OSError()
+    elif failure == "confirm":
+        channel.confirm.side_effect = EOFError()
+    elif failure == "lost":
+        channel.session.return_value = None
+    else:
+        channel.confirm.return_value = 1
+    assert guard.prepare(STOP) is None
+    assert not platform.effects
+
+
+@pytest.mark.parametrize("change", ["target", "scope", "revoke", "expiry", "error"])
+def test_failed_final_check_burns_approval(rig, change):
+    from copy import deepcopy
+
+    grants, platform, _, guard, clock = rig
+    grants.grant(STOP, 10)
+    approval = guard.prepare(STOP)
+    duplicate = deepcopy(approval)
+    scope, pinned = STOP, WINDOW
+    if change == "target":
+        pinned = replace(WINDOW, handle=33)
+    elif change == "scope":
+        scope = replace(STOP, operation=Operation.CHECK)
+    elif change == "revoke":
+        grants.revoke(STOP)
+    elif change == "expiry":
+        clock.return_value = 11
+    else:
+        platform.resolve = Mock(side_effect=OSError())
+    assert not approval.consume(scope, pinned)
+    assert not duplicate.consume(STOP, WINDOW)
+
+
+def test_absent_grant_does_not_query_platform(rig):
+    _, platform, channel, guard, _ = rig
+    platform.resolve = Mock()
+    assert guard.prepare(STOP) is None
+    platform.resolve.assert_not_called()
+    channel.session.assert_not_called()
