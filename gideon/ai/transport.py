@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from typing import TypeVar
 
+from gideon.config.timeouts import DEFAULT_TIMEOUTS
 from gideon.core.request_control import (
     RequestCancelled, RequestTimedOut, checkpoint, transport_timeout,
 )
@@ -19,7 +20,7 @@ class ProviderTimeout(ProviderError):
 
 
 def call_once(send: Callable[[float], T], timeouts: tuple[type[Exception], ...]) -> T:
-    budget = transport_timeout(60.0)
+    budget = transport_timeout(DEFAULT_TIMEOUTS.transport_seconds)
     try:
         result = send(budget)
     except (RequestCancelled, RequestTimedOut):

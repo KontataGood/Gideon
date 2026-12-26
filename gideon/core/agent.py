@@ -2,9 +2,11 @@ import logging
 from copy import deepcopy
 from threading import Lock
 
+from gideon.config.timeouts import DEFAULT_TIMEOUTS, Timeouts
 from gideon.ai.context import ContextManager
 from gideon.ai.tool_call import ToolCall, ToolCallBatch
 from gideon.ai.transport import ProviderError, ProviderTimeout
+from gideon.core.diagnostics import request_finished
 from gideon.core.outcome import Outcome, track_request
 from gideon.core.request_control import (
     RequestCancelled, RequestControl, RequestTimedOut, checkpoint, request_scope,
@@ -25,12 +27,15 @@ class Agent:
         tool_executor,
         context: ContextManager,
         router: RequestRouter,
+        *,
+        timeouts: Timeouts = DEFAULT_TIMEOUTS,
     ):
         self._ai = ai
         self._tool_registry = tool_registry
         self._tool_executor = tool_executor
         self._context = context
         self._router = router
+        self._timeouts = timeouts
 
         self._lock = Lock()
         self._active: RequestControl | None = None
@@ -47,7 +52,7 @@ class Agent:
                 raise RuntimeError("A request is already using this conversation.")
             self._active = control
         try:
-            with request_scope(control):
+            with request_scope(control, self._timeouts):
                 return self._process(text)
         finally:
             with self._lock:
@@ -58,6 +63,7 @@ class Agent:
     ) -> tuple[str | None, Outcome]:
         """Return display text separately from the metadata-only outcome."""
         with track_request() as progress:
+            reply = None
             try:
                 reply = self.process(text, control=control)
             except RequestCancelled:
@@ -75,8 +81,10 @@ class Agent:
             except Exception:
                 reason = "tool_error" if progress.failed_tool else "request_error"
             else:
-                return reply, progress.finish("ok")
-            return None, progress.finish(reason)
+                reason = "ok"
+            outcome = progress.finish(reason)
+            request_finished(outcome)
+            return reply, outcome
 
     def _process(self, text: str) -> str:
         self._context.add_user_message(text)

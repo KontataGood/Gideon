@@ -1,6 +1,7 @@
 import json
 from typing import Any
 
+from gideon.config.timeouts import DEFAULT_TIMEOUTS
 from gideon.ai.client import AIClient
 from gideon.ai.transport import call_once
 from gideon.ai.tool_call import ToolCall, ToolCallBatch
@@ -20,7 +21,7 @@ class OpenAIClient(AIClient):
             ) from error
 
         self._timeouts = (APITimeoutError,)
-        self._client = OpenAI(api_key=api_key, timeout=60.0, max_retries=0)
+        self._client = OpenAI(api_key=api_key, timeout=DEFAULT_TIMEOUTS.transport_seconds, max_retries=0)
         self._model = model
 
     def chat(
