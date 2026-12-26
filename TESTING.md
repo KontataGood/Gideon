@@ -1,0 +1,26 @@
+# Стратегия проверки
+
+Полный набор описан в [инструкции](DEVELOPMENT.md). Для проверки входа используйте python -m pytest -q tests/test_assistant.py::test_cli_routes_with_fake_platform_and_ai. Тест вызывает main.main, подменяет dotenv, ввод, конфигурацию, AI и платформу. Настоящие Agent, RequestRouter и ToolExecutor проходят через вычисление, запуск фиктивного приложения, URL, диалог и выход.
+
+В отдельном клоне Autom Task из его корня можно повторить проверку без запуска наблюдения.
+
+```python
+from app.core.event import Event
+from app.core.event_bus import EventBus
+from app.core.event_type import EventType
+
+bus = EventBus()
+seen = []
+event = Event(EventType.PROCESS_STARTED, "fake")
+def handler(event):
+    seen.append("typed")
+
+bus.subscribe(event.type, handler)
+bus.subscribe_all(lambda event: seen.append("global"))
+bus.publish(event)
+bus.unsubscribe(event.type, handler)
+bus.publish(event)
+assert seen == ["typed", "global", "global"]
+```
+
+Следующий слой — тесты отказа до вызова платформы. Реальные интеграции и системные действия не входят в этот прогон.
