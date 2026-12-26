@@ -7,6 +7,8 @@ from math import isfinite
 from threading import Event
 from time import monotonic
 
+from gideon.config.timeouts import DEFAULT_TIMEOUTS, Timeouts
+
 
 class RequestCancelled(Exception):
     """No further steps may start."""
@@ -45,27 +47,37 @@ class RequestControl:
         self.remaining()
 
 
+# Configuration and caller cancellation stay outside model-supplied arguments.
+_current: ContextVar[tuple[RequestControl, RequestControl, float] | None] = ContextVar(
+    "gideon_request", default=None,
+)
+
+
 def transport_timeout(maximum: float) -> float:
-    control = _current.get()
-    remaining = control.remaining() if control is not None else None
-    return maximum if remaining is None else min(maximum, remaining)
-
-
-# Keep control metadata outside model-supplied tool arguments.
-_current: ContextVar[RequestControl | None] = ContextVar("gideon_request", default=None)
+    active = _current.get()
+    if active is None:
+        return maximum
+    caller, configured, phase = active
+    budgets = (maximum, phase, caller.remaining(), configured.remaining())
+    return min(value for value in budgets if value is not None)
 
 
 @contextmanager
-def request_scope(control: RequestControl) -> Iterator[None]:
-    token = _current.set(control)
+def request_scope(
+    control: RequestControl, timeouts: Timeouts = DEFAULT_TIMEOUTS,
+) -> Iterator[None]:
+    configured = RequestControl(timeout=timeouts.request_seconds, clock=monotonic)
+    token = _current.set((control, configured, timeouts.transport_seconds))
     try:
-        control.check()
+        checkpoint()
         yield
     finally:
         _current.reset(token)
 
 
 def checkpoint() -> None:
-    control = _current.get()
-    if control is not None:
-        control.check()
+    active = _current.get()
+    if active is not None:
+        caller, configured, _ = active
+        caller.check()
+        configured.check()

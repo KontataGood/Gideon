@@ -2,6 +2,7 @@ import logging
 from copy import deepcopy
 from threading import Lock
 
+from gideon.config.timeouts import DEFAULT_TIMEOUTS, Timeouts
 from gideon.ai.context import ContextManager
 from gideon.ai.tool_call import ToolCall, ToolCallBatch
 from gideon.ai.transport import ProviderError, ProviderTimeout
@@ -25,12 +26,15 @@ class Agent:
         tool_executor,
         context: ContextManager,
         router: RequestRouter,
+        *,
+        timeouts: Timeouts = DEFAULT_TIMEOUTS,
     ):
         self._ai = ai
         self._tool_registry = tool_registry
         self._tool_executor = tool_executor
         self._context = context
         self._router = router
+        self._timeouts = timeouts
 
         self._lock = Lock()
         self._active: RequestControl | None = None
@@ -47,7 +51,7 @@ class Agent:
                 raise RuntimeError("A request is already using this conversation.")
             self._active = control
         try:
-            with request_scope(control):
+            with request_scope(control, self._timeouts):
                 return self._process(text)
         finally:
             with self._lock:

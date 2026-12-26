@@ -14,6 +14,7 @@ from gideon.core.agent import Agent
 from gideon.core.request_router import RequestRouter
 
 from gideon.config.manager import ConfigManager
+from gideon.config.timeouts import Timeouts
 from gideon.platforms.factory import PlatformFactory
 
 from gideon.tools.builtin.calculator import CalculatorTool
@@ -62,6 +63,7 @@ class Gideon:
             "config/config.json"
         )
 
+        timeouts = Timeouts.from_config(self.config)
         provider = self.config.get("ai.provider", "ollama")
         model = self.config.get("ai.model", "qwen3:4b")
         max_context_messages = self.config.get("assistant.max_context_messages", 50)
@@ -139,6 +141,7 @@ class Gideon:
             tool_executor=self.tool_executor,
             context=self.context,
             router=self.router,
+            timeouts=timeouts,
         )
 
         self._running = False
