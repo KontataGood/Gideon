@@ -3,6 +3,7 @@ import logging
 from dotenv import load_dotenv
 
 from gideon.core.assistant import Gideon
+from gideon.tools.executor import ToolPermissionDenied
 
 
 logger = logging.getLogger("gideon")
@@ -31,6 +32,8 @@ def main() -> int:
             try:
                 response = gideon.agent.process(user_input)
                 print(f"Gideon: {response}\n")
+            except ToolPermissionDenied:
+                print("Gideon: Действие не подтверждено. Выполнение отменено.")
             except Exception:
                 logger.exception("Failed to process user request.")
                 print("Gideon: Произошла ошибка при обработке запроса. Подробности записаны в журнал.")

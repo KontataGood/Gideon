@@ -1,8 +1,10 @@
 import logging
+from copy import deepcopy
 
 from gideon.ai.context import ContextManager
 from gideon.ai.tool_call import ToolCall, ToolCallBatch
 from gideon.core.request_router import RequestRouter, RequestType
+from gideon.tools.executor import ToolPermissionDenied
 
 
 logger = logging.getLogger(__name__)
@@ -39,6 +41,8 @@ class Agent:
                 "Router returned TOOL without tool name."
             )
 
+        if not hasattr(self._tool_executor, "execute_ai_batch"):
+            self._check_legacy_tool(route.tool_name)
         arguments = route.arguments or {}
 
         result = self._tool_executor.execute(
@@ -48,6 +52,13 @@ class Agent:
 
         self._context.add_assistant_message(str(result))
         return str(result)
+
+    @staticmethod
+    def _check_legacy_tool(name: str) -> None:
+        if name in {"open_url", "open_application", "process"}:
+            raise ToolPermissionDenied("Legacy executor cannot confirm this tool.")
+        if name != "calculator":
+            raise ValueError(f"Неизвестный инструмент для старого исполнителя: {name}")
 
     def _process_ai_request(self) -> str:
         max_tool_rounds = 5
@@ -79,18 +90,22 @@ class Agent:
                     raise TypeError("AI tool call arguments must be an object.")
 
             logger.debug("AI requested %d tool call(s).", len(response.calls))
-            self._context.add_tool_calls(response.calls)
+            calls = deepcopy(response.calls)
+            execute_batch = getattr(self._tool_executor, "execute_ai_batch", None)
+            if execute_batch is None:
+                # Legacy integrations have no batch consent channel.
+                for call in calls:
+                    self._check_legacy_tool(call.tool_name)
+                results = [
+                    self._tool_executor.execute(call.tool_name, **call.arguments)
+                    for call in calls
+                ]
+            else:
+                results = execute_batch([(call.tool_name, call.arguments) for call in calls])
 
-            for call in response.calls:
-                result = self._tool_executor.execute(
-                    call.tool_name,
-                    **call.arguments,
-                )
-
-                self._context.add_tool_result(
-                    call.tool_name,
-                    result,
-                )
+            self._context.add_tool_calls(calls)
+            for call, result in zip(calls, results, strict=True):
+                self._context.add_tool_result(call.tool_name, result)
 
         raise RuntimeError(
             "Maximum number of tool-call rounds exceeded."

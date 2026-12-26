@@ -108,3 +108,46 @@ def test_cli_denial_continues_to_safe_route(rig, monkeypatch, capsys):
     assert "Gideon: 4" in output
     assert not platform.mock_calls
     ai.chat.assert_not_called()
+
+
+def test_late_invalid_schema_prevents_even_confirmation(rig):
+    platform, ai, _ = rig
+    confirm = Mock(return_value=True)
+    app = assistant.Gideon(ai=ai, config=FakeConfig(), confirm_tool=confirm)
+    ai.chat.return_value = ToolCallBatch([
+        ToolCall("open_application", {"application": "Fake"}),
+        ToolCall("process", {"action": "invalid", "process": "Fake"}),
+    ])
+    with pytest.raises(ValueError):
+        app.agent.process("test")
+    confirm.assert_not_called()
+    assert not platform.mock_calls
+
+
+def test_untrusted_tool_cannot_claim_calculator_exemption():
+    from gideon.tools.executor import ToolExecutor
+    from gideon.tools.registry import ToolRegistry
+
+    tool = Mock()
+    tool.name = "calculator"
+    tool.parameters = {"type": "object"}
+    registry = ToolRegistry()
+    registry.register(tool)
+    with pytest.raises(PermissionError):
+        ToolExecutor(registry, Mock()).execute("calculator")
+    tool.execute.assert_not_called()
+
+
+def test_legacy_executor_cannot_run_system_calls():
+    from tests.test_agent import FakeToolExecutor, create_agent
+    from gideon.ai.context import ContextManager
+
+    ai = Mock()
+    ai.chat.side_effect = [ToolCallBatch([
+        ToolCall("open_application", {"application": "Fake"}),
+    ]), "done"]
+    executor = FakeToolExecutor({"open_application": "done"})
+    agent = create_agent(ai, executor, ContextManager(system_prompt="Test"))
+    with pytest.raises(PermissionError):
+        agent.process("test")
+    assert executor.executed == []

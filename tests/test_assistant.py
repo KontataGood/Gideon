@@ -107,7 +107,15 @@ def test_cli_routes_with_fake_platform_and_ai(monkeypatch, capsys):
     monkeypatch.setattr(main, "load_dotenv", lambda: None)
     monkeypatch.setattr(assistant_module.PlatformFactory, "create", RecordingPlatform)
     monkeypatch.setattr(assistant_module, "load_system_prompt", lambda: "Test")
-    monkeypatch.setattr(main, "Gideon", lambda: Gideon(ai=RecordingAI(), config=FakeConfig()))
+    def confirm_fake(source, name, arguments):
+        return source == "direct" and (name, arguments) in [
+            ("open_application", {"application": "Fake"}),
+            ("open_url", {"url": "https://example.invalid"}),
+        ]
+
+    monkeypatch.setattr(main, "Gideon", lambda: Gideon(
+        ai=RecordingAI(), config=FakeConfig(), confirm_tool=confirm_fake,
+    ))
     lines = iter(["", "посчитай 2+2", "open application Fake", "открой https://example.invalid", "Привет", "exit"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(lines))
 

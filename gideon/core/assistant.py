@@ -2,7 +2,7 @@ from gideon.core.event import Event
 from gideon.core.event_bus import EventBus
 from gideon.core.event_type import EventType
 
-from gideon.tools.executor import ToolExecutor
+from gideon.tools.executor import ConfirmTool, ToolExecutor
 from gideon.tools.registry import ToolRegistry
 
 from gideon.ai.factory import AIFactory
@@ -50,6 +50,8 @@ class Gideon:
         memory=None,
         voice=None,
         config=None,
+        *,
+        confirm_tool: ConfirmTool | None = None,
     ):
         self.memory = memory
         self.voice = voice
@@ -117,6 +119,7 @@ class Gideon:
         # Tool executor
         self.tool_executor = ToolExecutor(
             registry=self.tools,
+            confirm_tool=confirm_tool,
             event_bus=self.event_bus,
         )
 
