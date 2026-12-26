@@ -151,14 +151,15 @@ class Gideon:
 
         self._running = True
 
-        self.event_bus.publish(
-            Event(
-                type=EventType.SYSTEM_STARTED,
-                data={},
-            )
-        )
+        try:
+            self.event_bus.publish(Event(type=EventType.SYSTEM_STARTED, data={}))
+        except BaseException:
+            # Preserve cleanup notifications for components that already started.
+            self.stop()
+            raise
 
-        print("Gideon started.")
+        if self._running:
+            print("Gideon started.")
 
     def stop(self):
         """Останавливает ассистента."""
@@ -167,6 +168,7 @@ class Gideon:
             return
 
         self._running = False
+        self.agent.cancel_current()
 
         self.event_bus.publish(
             Event(

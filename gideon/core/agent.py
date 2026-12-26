@@ -1,8 +1,10 @@
 import logging
 from copy import deepcopy
+from threading import Lock
 
 from gideon.ai.context import ContextManager
 from gideon.ai.tool_call import ToolCall, ToolCallBatch
+from gideon.core.request_control import RequestControl, checkpoint, request_scope
 from gideon.core.request_router import RequestRouter, RequestType
 from gideon.tools.executor import ToolPermissionDenied
 from gideon.tools.limits import MAX_CALLS, ToolLimitError, check_batch
@@ -26,10 +28,32 @@ class Agent:
         self._context = context
         self._router = router
 
-    def process(self, text: str) -> str:
+        self._lock = Lock()
+        self._active: RequestControl | None = None
+
+    def cancel_current(self) -> None:
+        with self._lock:
+            if self._active is not None:
+                self._active.cancel()
+
+    def process(self, text: str, *, control: RequestControl | None = None) -> str:
+        control = control if control is not None else RequestControl()
+        with self._lock:
+            if self._active is not None:
+                raise RuntimeError("A request is already using this conversation.")
+            self._active = control
+        try:
+            with request_scope(control):
+                return self._process(text)
+        finally:
+            with self._lock:
+                self._active = None
+
+    def _process(self, text: str) -> str:
         self._context.add_user_message(text)
 
         route = self._router.route(text)
+        checkpoint()
 
         if route.type == RequestType.TOOL:
             return self._execute_routed_tool(route)
@@ -65,12 +89,14 @@ class Agent:
         max_tool_rounds = 5
 
         for _ in range(max_tool_rounds):
+            checkpoint()
             response = self._ai.chat(
                 messages=self._context.get_messages(),
                 tools=self._tool_registry.get_schemas(),
                 think=True,
             )
 
+            checkpoint()
             if isinstance(response, str):
                 self._context.add_assistant_message(response)
                 return response
@@ -100,10 +126,10 @@ class Agent:
                 # Legacy integrations have no batch consent channel.
                 for call in calls:
                     self._check_legacy_tool(call.tool_name)
-                results = [
-                    self._tool_executor.execute(call.tool_name, **call.arguments)
-                    for call in calls
-                ]
+                results = []
+                for call in calls:
+                    checkpoint()
+                    results.append(self._tool_executor.execute(call.tool_name, **call.arguments))
             else:
                 results = execute_batch([(call.tool_name, call.arguments) for call in calls])
 

@@ -34,11 +34,21 @@ class EventBus:
 
         self._global_handlers.append(handler)
 
+    def unsubscribe(self, event_type: EventType, handler: Callable[[Event], None]):
+        """Снимает одну подписку. Повторное снятие отсутствующей безопасно."""
+        handlers = self._handlers.get(event_type)
+        if handlers and handler in handlers:
+            handlers.remove(handler)
+            if not handlers:
+                del self._handlers[event_type]
+
+    def unsubscribe_all(self, handler: Callable[[Event], None]):
+        """Снимает одну глобальную подписку."""
+        if handler in self._global_handlers:
+            self._global_handlers.remove(handler)
+
     def publish(self, event: Event):
-        """Публикует событие."""
-
-        for handler in self._handlers[event.type]:
-            handler(event)
-
-        for handler in self._global_handlers:
+        """Изменения подписок вступают в силу со следующей публикации."""
+        handlers = (*self._handlers.get(event.type, ()), *self._global_handlers)
+        for handler in handlers:
             handler(event)
