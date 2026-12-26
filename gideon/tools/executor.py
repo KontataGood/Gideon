@@ -1,37 +1,68 @@
 import logging
+from collections.abc import Callable
+from copy import deepcopy
 from typing import Any
 
 from gideon.core.event import Event
 from gideon.core.event_type import EventType
+from gideon.tools.builtin.calculator import CalculatorTool
 from gideon.tools.registry import ToolRegistry
 
 
 logger = logging.getLogger(__name__)
 
 
+class ToolPermissionDenied(PermissionError):
+    """No explicit permission for this invocation."""
+
+
+ConfirmTool = Callable[[str, str, dict[str, Any]], bool]
+
+
 class ToolExecutor:
     """Выполняет инструменты через ToolRegistry с проверкой аргументов."""
 
-    def __init__(self, registry: ToolRegistry, event_bus):
+    def __init__(self, registry: ToolRegistry, event_bus, *, confirm_tool: ConfirmTool | None = None):
         self._registry = registry
         self._event_bus = event_bus
+        self._confirm_tool = confirm_tool
 
     def execute(self, tool_name: str, **kwargs: Any) -> Any:
-        """Проверяет вызов, публикует события и выполняет инструмент."""
-        if not isinstance(tool_name, str) or not tool_name.strip():
-            raise ValueError("Tool name must be a non-empty string.")
-        if not isinstance(kwargs, dict):  # Defensive; **kwargs normally guarantees this.
-            raise TypeError("Tool arguments must be an object.")
+        return self._execute_batch("direct", [(tool_name, kwargs)])[0]
 
-        tool = self._registry.get(tool_name)
-        if tool is None:
-            raise ValueError(f"Tool '{tool_name}' is not registered.")
+    def execute_ai_batch(self, calls: list[tuple[str, dict[str, Any]]]) -> list[Any]:
+        return self._execute_batch("ai", calls)
 
-        self._validate_arguments(tool.parameters, kwargs)
+    def _execute_batch(self, source, calls):
+        # Resolve every tool before asking for consent or publishing events.
+        prepared = []
+        for name, arguments in calls:
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("Tool name must be a non-empty string.")
+            if not isinstance(arguments, dict):
+                raise TypeError("Tool arguments must be an object.")
+            tool = self._registry.get(name)
+            if tool is None:
+                raise ValueError(f"Tool '{name}' is not registered.")
+            snapshot = deepcopy(arguments)
+            self._validate_arguments(tool.parameters, snapshot)
+            prepared.append((tool, name, snapshot))
 
+        for tool, name, snapshot in prepared:
+            if type(tool) is CalculatorTool:
+                continue
+            if (
+                self._confirm_tool is None
+                or self._confirm_tool(source, name, deepcopy(snapshot)) is not True
+            ):
+                raise ToolPermissionDenied("Tool invocation was not confirmed.")
+
+        return [self._run(*item) for item in prepared]
+
+    def _run(self, tool, tool_name, kwargs):
         self._event_bus.publish(Event(
             type=EventType.TOOL_STARTED,
-            data={"tool": tool_name, "arguments": kwargs.copy()},
+            data={"tool": tool_name, "arguments": deepcopy(kwargs)},
         ))
 
         try:
@@ -93,4 +124,4 @@ class ToolExecutor:
             "null": lambda v: v is None,
         }
         check = checks.get(expected)
-        return check(value) if check else True
+        return check(value) if check else False

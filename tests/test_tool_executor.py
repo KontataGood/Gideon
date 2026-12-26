@@ -50,6 +50,7 @@ def setup_executor():
 
     executor = ToolExecutor(
         registry=registry,
+        confirm_tool=lambda source, name, args: name in {"dummy", "failing"},
         event_bus=event_bus,
     )
 
