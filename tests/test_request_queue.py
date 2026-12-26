@@ -303,3 +303,51 @@ def test_single_worker_fifo_and_no_duplicate_delivery(build, queues):
         assert job.result(timeout=2)[0] == "ok"
         assert job.result()[0] == "ok"
     assert calls == ["0", "1", "2", "3"]
+
+
+def test_host_defers_cleanup_until_blocked_transport_returns(build, queues):
+    entered, release = Event(), Event()
+    host, platform = build(blocked(entered, release))
+    waiting, other = build(confirm=lambda *_: True)
+    queue = queues(workers=1, capacity=1)
+    events = []
+    host.event_bus.subscribe_all(lambda event: events.append(event.type))
+    host.start()
+    host.own_queue(queue)
+    host.register_cleanup(lambda: events.append("released"))
+    try:
+        active = queue.submit(host.agent, "hold")
+        assert entered.wait(2)
+        pending = queue.submit(waiting.agent, "open application Demo")
+        assert host.stop(timeout=0) is False
+        assert not host.running
+        assert events == [EventType.SYSTEM_STARTED]
+        assert pending.result()[1].reason == "cancelled"
+        with pytest.raises(Rejected, match="closed"):
+            queue.submit(waiting.agent, "new")
+        with pytest.raises(RuntimeError, match="Shutdown"):
+            host.start()
+        assert host.stop(timeout=0) is False
+    finally:
+        release.set()
+    assert host.stop(timeout=2) is True
+    assert active.result()[1].reason == "cancelled"
+    host.stop()
+    assert events == [EventType.SYSTEM_STARTED, EventType.SYSTEM_STOPPED, "released"]
+    assert not platform.mock_calls and not other.mock_calls
+    host.ai.chat.assert_called_once()
+
+
+def test_queue_ownership_is_explicit_per_cycle(build, queues):
+    host, _ = build()
+    queue = queues(workers=1)
+    with pytest.raises(RuntimeError):
+        host.own_queue(queue)
+    host.start()
+    host.own_queue(queue)
+    with pytest.raises(RuntimeError):
+        host.own_queue(queues(workers=1))
+    assert host.stop() is True
+    host.start()
+    host.own_queue(queues(workers=1))
+    assert host.stop() is True
