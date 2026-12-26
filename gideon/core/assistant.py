@@ -1,3 +1,6 @@
+from collections.abc import Callable
+
+from gideon.core.diagnostics import Failure, lifecycle_failure
 from gideon.core.event import Event
 from gideon.core.event_bus import EventBus
 from gideon.core.event_type import EventType
@@ -146,9 +149,22 @@ class Gideon:
 
         self._running = False
 
+        self._stopping = False
+        self._cleanup: list[Callable[[], None]] = []
+
+    def register_cleanup(self, release: Callable[[], None]) -> None:
+        """Register a synchronous release for the current startup cycle."""
+        if not self._running:
+            raise RuntimeError("No active lifecycle.")
+        if not callable(release):
+            raise TypeError("Expected a cleanup callback.")
+        self._cleanup.append(release)
+
     def start(self):
         """Запускает ассистента."""
 
+        if self._stopping:
+            raise RuntimeError("Shutdown in progress.")
         if self._running:
             return
 
@@ -158,7 +174,10 @@ class Gideon:
             self.event_bus.publish(Event(type=EventType.SYSTEM_STARTED, data={}))
         except BaseException:
             # Preserve cleanup notifications for components that already started.
-            self.stop()
+            try:
+                self.stop()
+            except Exception:
+                lifecycle_failure(Failure.ROLLBACK)
             raise
 
         if self._running:
@@ -171,15 +190,24 @@ class Gideon:
             return
 
         self._running = False
-        self.agent.cancel_current()
+        self._stopping = True
+        releases, self._cleanup = self._cleanup, []
 
-        self.event_bus.publish(
-            Event(
-                type=EventType.SYSTEM_STOPPED,
-                data={},
-            )
-        )
+        def notify():
+            self.event_bus.publish(Event(type=EventType.SYSTEM_STOPPED, data={}))
 
+        first_error = None
+        try:
+            for release in (self.agent.cancel_current, notify, *reversed(releases)):
+                try:
+                    release()
+                except Exception as error:
+                    if first_error is None:
+                        first_error = error
+        finally:
+            self._stopping = False
+        if first_error is not None:
+            raise first_error
         print("Gideon stopped.")
 
     @property

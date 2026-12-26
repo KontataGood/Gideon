@@ -116,3 +116,31 @@ def test_diagnostic_failure_does_not_change_completed_result(app, monkeypatch):
     monkeypatch.setattr(logging.getLogger("gideon.diagnostics"), "log", broken)
     reply, outcome = app.agent.process_result("calculate 2+2")
     assert reply == "4" and outcome.status == "success"
+
+
+def test_diagnostic_id_failure_does_not_discard_result(app, monkeypatch):
+    from gideon.core import diagnostics
+    monkeypatch.setattr(diagnostics, "uuid4", Mock(side_effect=OSError("SECRET")))
+    reply, outcome = app.agent.process_result("calculate 2+2")
+    assert reply == "4" and outcome.completed == 1
+
+
+def test_untrusted_diagnostic_codes_are_not_serialized(caplog):
+    from gideon.core.diagnostics import request_finished
+    from gideon.core.outcome import Outcome
+    caplog.set_level(logging.INFO)
+    request_finished(Outcome("failed", "SECRET", 0, 0))
+    request_finished(Outcome("success", "ok", "SECRET", 0))
+    assert not caplog.records
+
+
+def test_explicit_releases_run_even_when_another_release_fails(app):
+    calls = []
+    app.start()
+    app.register_cleanup(lambda: calls.append("first"))
+    app.register_cleanup(Mock(side_effect=RuntimeError("cleanup")))
+    app.register_cleanup(lambda: calls.append("last"))
+    with pytest.raises(RuntimeError, match="cleanup"):
+        app.stop()
+    app.stop()
+    assert calls == ["last", "first"]

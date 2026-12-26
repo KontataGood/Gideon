@@ -50,5 +50,14 @@ class EventBus:
     def publish(self, event: Event):
         """Изменения подписок вступают в силу со следующей публикации."""
         handlers = (*self._handlers.get(event.type, ()), *self._global_handlers)
+        first_error = None
         for handler in handlers:
-            handler(event)
+            try:
+                handler(event)
+            except Exception as error:
+                if event.type is not EventType.SYSTEM_STOPPED:
+                    raise
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
