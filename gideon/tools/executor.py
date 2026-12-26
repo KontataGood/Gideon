@@ -4,6 +4,7 @@ from copy import deepcopy
 from typing import Any
 
 from gideon.core.event import Event
+from gideon.core.request_control import RequestCancelled, RequestTimedOut, checkpoint
 from gideon.core.event_type import EventType
 from gideon.journal import Action, DecisionJournal, Reason
 from gideon.permissions import LocalPermissions, Operation, Origin, Permit, Scope, ToolName
@@ -73,7 +74,11 @@ class ToolExecutor:
                 if type(tool) is CalculatorTool:
                     tool.execute(**snapshot)
 
-        permits = [self._prepare(source, *item) for item in prepared]
+        permits = []
+        for item in prepared:
+            checkpoint()
+            permits.append(self._prepare(source, *item))
+        checkpoint()
         for (tool, _, args), permit in zip(prepared, permits, strict=True):
             if permit is not None and not permit.valid():
                 self._record(tool, args, Reason.STALE)
@@ -147,19 +152,22 @@ class ToolExecutor:
         return permit
 
     def _run(self, tool, tool_name, kwargs, permit):
+        checkpoint()
         self._event_bus.publish(Event(
             type=EventType.TOOL_STARTED,
             data={"tool": tool_name, "arguments": deepcopy(kwargs)},
         ))
 
         try:
+            checkpoint()
             # A synchronous event handler may revoke a previously checked grant.
             if permit is not None and not permit.consume():
                 self._record(tool, kwargs, Reason.STALE)
                 raise ToolPermissionDenied("Permission expired or revoked.")
             result = tool.execute(**kwargs)
         except Exception as error:
-            logger.exception("Tool execution failed: %s", tool_name)
+            if not isinstance(error, (RequestCancelled, RequestTimedOut)):
+                logger.exception("Tool execution failed: %s", tool_name)
             self._event_bus.publish(Event(
                 type=EventType.TOOL_FAILED,
                 data={"tool": tool_name, "error": str(error)},

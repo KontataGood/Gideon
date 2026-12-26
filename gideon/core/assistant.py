@@ -168,6 +168,7 @@ class Gideon:
             return
 
         self._running = False
+        self.agent.cancel_current()
 
         self.event_bus.publish(
             Event(

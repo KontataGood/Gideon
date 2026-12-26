@@ -87,3 +87,16 @@ def test_cli_stop_failure_returns_nonzero(app, monkeypatch):
     monkeypatch.setattr("builtins.input", lambda _: "quit")
     assert main.main() == 1
     assert not app.running
+
+
+def test_failed_start_sends_cleanup_once(app):
+    events = []
+    app.event_bus.subscribe_all(lambda event: events.append(event.type))
+    app.event_bus.subscribe_all(
+        Mock(side_effect=[RuntimeError("startup"), None])
+    )
+    with pytest.raises(RuntimeError, match="startup"):
+        app.start()
+    app.stop()
+    assert events == [EventType.SYSTEM_STARTED, EventType.SYSTEM_STOPPED]
+    assert not app.running

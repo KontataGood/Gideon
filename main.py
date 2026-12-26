@@ -3,6 +3,7 @@ import logging
 from dotenv import load_dotenv
 
 from gideon.core.assistant import Gideon
+from gideon.core.request_control import RequestCancelled, RequestTimedOut
 from gideon.tools.executor import ToolPermissionDenied
 from gideon.tools.limits import ToolLimitError
 
@@ -34,6 +35,10 @@ def main() -> int:
             try:
                 response = gideon.agent.process(user_input)
                 print(f"Gideon: {response}\n")
+            except RequestCancelled:
+                print("Gideon: Запрос отменён. Проверьте уже выполненные действия.")
+            except RequestTimedOut:
+                print("Gideon: Время ожидания истекло. Проверьте уже выполненные действия.")
             except ToolLimitError:
                 print("Gideon: Превышен лимит вычислений или размера запроса.")
             except ToolPermissionDenied:

@@ -112,3 +112,33 @@ def test_cli_stop_during_model_response(rig, monkeypatch, capsys):
     assert main.main() == 0
     output = capsys.readouterr().out
     assert "отменён" in output and "late response" not in output
+
+
+def test_reentrant_request_does_not_replace_active_control(rig):
+    app, ai, _, _ = rig
+
+    def respond(**kwargs):
+        with pytest.raises(RuntimeError, match="already using"):
+            app.agent.process("nested")
+        app.agent.cancel_current()
+        return "late"
+
+    ai.chat.side_effect = respond
+    with pytest.raises(RequestCancelled):
+        app.agent.process("outer")
+    assert "nested" not in repr(app.context.get_messages())
+    assert app.agent.process("calculate 1+1") == "2"
+
+
+def test_timeout_after_first_action_stops_second(rig):
+    app, ai, _, platform = rig
+    clock = Mock(return_value=1)
+    control = RequestControl(timeout=2, clock=clock)
+    ai.chat.return_value = ToolCallBatch([
+        ToolCall("open_application", {"application": name}) for name in ("A", "B")
+    ])
+    app.event_bus.subscribe(EventType.TOOL_FINISHED, lambda _: setattr(clock, "return_value", 3))
+    with pytest.raises(RequestTimedOut):
+        app.agent.process("test", control=control)
+    platform.open_application.assert_called_once_with("A")
+    ai.chat.assert_called_once()
