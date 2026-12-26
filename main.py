@@ -3,6 +3,7 @@ import logging
 from dotenv import load_dotenv
 
 from gideon.core.assistant import Gideon
+from gideon.core.diagnostics import Failure, lifecycle_failure
 
 
 _MESSAGES = {
@@ -16,17 +17,16 @@ _MESSAGES = {
 }
 
 
-logger = logging.getLogger("gideon")
-
-
 def main() -> int:
-    load_dotenv()
+    phase = Failure.START
     gideon = None
     exit_code = 0
 
     try:
+        load_dotenv()
         gideon = Gideon()
         gideon.start()
+        phase = Failure.RUN
         print("\nType 'exit' or 'quit' to stop.\n")
 
         while gideon.running:
@@ -45,7 +45,6 @@ def main() -> int:
                 print(f"Gideon: {response}\n")
                 continue
 
-            logger.warning("Request stopped: %s (%s)", outcome.reason, outcome.status)
             print("Gideon:", _MESSAGES.get(outcome.reason, "Ошибка обработки запроса."))
             if outcome.completed or outcome.uncertain:
                 print(f"Завершено вызовов: {outcome.completed}. "
@@ -54,22 +53,22 @@ def main() -> int:
     except KeyboardInterrupt:
         print()
     except Exception:
-        logger.exception("Gideon failed to start or run.")
+        lifecycle_failure(phase)
         exit_code = 1
     finally:
         if gideon is not None:
             try:
                 gideon.stop()
             except Exception:
-                logger.exception("Gideon failed to stop.")
+                lifecycle_failure(Failure.STOP)
                 exit_code = 1
 
     return exit_code
 
 
 if __name__ == "__main__":
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    diagnostics = logging.getLogger("gideon.diagnostics")
+    diagnostics.setLevel(logging.INFO)
+    diagnostics.addHandler(logging.StreamHandler())
+    diagnostics.propagate = False
     raise SystemExit(main())

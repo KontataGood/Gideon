@@ -85,3 +85,29 @@ def test_explicit_control_cannot_extend_configured_deadline(build, monkeypatch):
     reply, outcome = app.agent.process_result("test", control=RequestControl())
     assert reply is None and outcome.reason == "deadline"
     assert transport_timeout(60) == 60
+
+
+def test_nested_agents_restore_each_budget_and_keep_histories_separate(build):
+    create, _ = build
+    first_ai, second_ai = Mock(), Mock()
+    first = create({"timeouts": {"transport_seconds": 5}}, first_ai)
+    second = create({"timeouts": {"transport_seconds": 2}}, second_ai)
+    seen = []
+
+    def nested(**kwargs):
+        seen.append(transport_timeout(60))
+        return "second reply"
+
+    def outer(**kwargs):
+        seen.append(transport_timeout(60))
+        second.agent.process("second prompt")
+        seen.append(transport_timeout(60))
+        return "first reply"
+
+    first_ai.chat.side_effect = outer
+    second_ai.chat.side_effect = nested
+    first.agent.process("first prompt")
+    assert seen == [5, 2, 5]
+    assert "second prompt" not in repr(first.context.get_messages())
+    assert "first prompt" not in repr(second.context.get_messages())
+    assert transport_timeout(60) == 60
