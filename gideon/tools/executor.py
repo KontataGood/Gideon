@@ -5,7 +5,10 @@ from typing import Any
 
 from gideon.core.event import Event
 from gideon.core.event_type import EventType
+from gideon.permissions import LocalPermissions, Operation, Origin, Permit, Scope, ToolName
 from gideon.tools.builtin.calculator import CalculatorTool
+from gideon.tools.builtin.open_application import OpenApplicationTool
+from gideon.tools.builtin.process import ProcessTool
 from gideon.tools.registry import ToolRegistry
 from gideon.tools.limits import check_batch
 
@@ -23,7 +26,12 @@ ConfirmTool = Callable[[str, str, dict[str, Any]], bool]
 class ToolExecutor:
     """Выполняет инструменты через ToolRegistry с проверкой аргументов."""
 
-    def __init__(self, registry: ToolRegistry, event_bus, *, confirm_tool: ConfirmTool | None = None):
+    def __init__(
+        self, registry: ToolRegistry, event_bus, *,
+        confirm_tool: ConfirmTool | None = None,
+        permissions: LocalPermissions | None = None,
+    ):
+        self._permissions = permissions
         self._registry = registry
         self._event_bus = event_bus
         self._confirm_tool = confirm_tool
@@ -58,24 +66,57 @@ class ToolExecutor:
                 if type(tool) is CalculatorTool:
                     tool.execute(**snapshot)
 
-        for tool, name, snapshot in prepared:
-            if type(tool) is CalculatorTool:
-                continue
-            if (
-                self._confirm_tool is None
-                or self._confirm_tool(source, name, deepcopy(snapshot)) is not True
-            ):
+        permits = [self._prepare(source, *item) for item in prepared]
+        if any(p is not None and not p.valid() for p in permits):
+            raise ToolPermissionDenied("Permission changed during preparation.")
+
+        return [
+            self._run(*item, permit)
+            for item, permit in zip(prepared, permits, strict=True)
+        ]
+
+    def _prepare(self, source, tool, name, snapshot) -> Permit | None:
+        if type(tool) is CalculatorTool:
+            return None
+        if self._confirm_tool is None:
+            raise ToolPermissionDenied("Confirmation unavailable.")
+
+        def confirm():
+            return self._confirm_tool(source, name, deepcopy(snapshot))
+
+        if self._permissions is None:
+            if confirm() is not True:
                 raise ToolPermissionDenied("Tool invocation was not confirmed.")
+            return None
 
-        return [self._run(*item) for item in prepared]
+        try:
+            if type(tool) is ProcessTool and set(snapshot) == {"action", "process"}:
+                operation = Operation(snapshot["action"])
+                resource = snapshot["process"]
+            elif type(tool) is OpenApplicationTool and set(snapshot) == {"application"}:
+                operation = Operation.OPEN
+                resource = snapshot["application"]
+            else:
+                raise ToolPermissionDenied("No permission mapping for this tool.")
+            scope = Scope(Origin(source), ToolName(name), operation, resource)
+        except ValueError:
+            raise ToolPermissionDenied("Unsupported permission scope.") from None
 
-    def _run(self, tool, tool_name, kwargs):
+        permit = self._permissions.prepare(scope, confirm)
+        if permit is None:
+            raise ToolPermissionDenied("Permission denied.")
+        return permit
+
+    def _run(self, tool, tool_name, kwargs, permit):
         self._event_bus.publish(Event(
             type=EventType.TOOL_STARTED,
             data={"tool": tool_name, "arguments": deepcopy(kwargs)},
         ))
 
         try:
+            # A synchronous event handler may revoke a previously checked grant.
+            if permit is not None and not permit.consume():
+                raise ToolPermissionDenied("Permission expired or revoked.")
             result = tool.execute(**kwargs)
         except Exception as error:
             logger.exception("Tool execution failed: %s", tool_name)
