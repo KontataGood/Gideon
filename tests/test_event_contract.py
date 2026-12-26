@@ -193,3 +193,21 @@ def test_candidate_guard_bounds_one_synthetic_chain(scenario, mode, expected):
         bus.publish(event)
     assert len(delivered) == expected
     assert not pending
+
+
+def test_subscribers_share_mutable_data(scenario):
+    bus, start, _ = scenario
+    seen = []
+    bus.subscribe(start.type, lambda event: event.data.update(process="Changed.exe"))
+    bus.subscribe_all(lambda event: seen.append(event.data["process"]))
+    bus.publish(start)
+    assert seen == ["Changed.exe"]
+
+
+def test_missing_process_is_not_validated_by_either_bus(scenario):
+    bus, start, _ = scenario
+    start.data.clear()
+    seen = []
+    bus.subscribe_all(lambda event: seen.append(event.data.copy()))
+    bus.publish(start)
+    assert seen == [{}]
