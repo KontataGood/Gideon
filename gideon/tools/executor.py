@@ -1,4 +1,5 @@
 import logging
+from threading import Lock
 from collections.abc import Callable
 from copy import deepcopy
 from typing import Any
@@ -18,6 +19,13 @@ from gideon.tools.limits import check_batch
 
 
 logger = logging.getLogger(__name__)
+
+
+_effect_slot = Lock()
+
+
+class EffectBusy(RuntimeError):
+    """Another potentially effectful batch is already being handled."""
 
 
 class ToolPermissionDenied(PermissionError):
@@ -75,6 +83,17 @@ class ToolExecutor:
                 if type(tool) is CalculatorTool:
                     tool.execute(**snapshot)
 
+        if all(type(tool) is CalculatorTool for tool, _, _ in prepared):
+            return self._dispatch(source, prepared)
+        checkpoint()
+        if not _effect_slot.acquire(blocking=False):
+            raise EffectBusy()
+        try:
+            return self._dispatch(source, prepared)
+        finally:
+            _effect_slot.release()
+
+    def _dispatch(self, source, prepared):
         permits = []
         for item in prepared:
             checkpoint()
@@ -165,6 +184,7 @@ class ToolExecutor:
             if permit is not None and not permit.consume():
                 self._record(tool, kwargs, Reason.STALE)
                 raise ToolPermissionDenied("Permission expired or revoked.")
+            checkpoint()
             with tool_invocation(pure=type(tool) is CalculatorTool):
                 result = tool.execute(**kwargs)
         except Exception as error:

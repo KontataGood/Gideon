@@ -7,6 +7,7 @@ from gideon.core.diagnostics import Failure, lifecycle_failure
 
 
 _MESSAGES = {
+    "busy": "Диалог или исполнитель занят. Запрос не повторялся.",
     "cancelled": "Запрос отменён.",
     "deadline": "Время ожидания истекло.",
     "provider_timeout": "Модель не ответила вовремя.",

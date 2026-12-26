@@ -12,11 +12,15 @@ from gideon.core.request_control import (
     RequestCancelled, RequestControl, RequestTimedOut, checkpoint, request_scope,
 )
 from gideon.core.request_router import RequestRouter, RequestType
-from gideon.tools.executor import ToolPermissionDenied
+from gideon.tools.executor import EffectBusy, ToolPermissionDenied
 from gideon.tools.limits import MAX_CALLS, ToolLimitError, check_batch
 
 
 logger = logging.getLogger(__name__)
+
+
+class ConversationBusy(RuntimeError):
+    """Another call currently owns this history."""
 
 
 class Agent:
@@ -40,6 +44,14 @@ class Agent:
         self._lock = Lock()
         self._active: RequestControl | None = None
 
+    @property
+    def conversation_key(self) -> int:
+        return id(self._context)
+
+    @property
+    def request_timeout(self) -> float | None:
+        return self._timeouts.request_seconds
+
     def cancel_current(self) -> None:
         with self._lock:
             if self._active is not None:
@@ -49,11 +61,13 @@ class Agent:
         control = control if control is not None else RequestControl()
         with self._lock:
             if self._active is not None:
-                raise RuntimeError("A request is already using this conversation.")
+                raise ConversationBusy("A request is already using this conversation.")
             self._active = control
         try:
             with request_scope(control, self._timeouts):
-                return self._process(text)
+                reply = self._process(text)
+                checkpoint()
+                return reply
         finally:
             with self._lock:
                 self._active = None
@@ -74,6 +88,8 @@ class Agent:
                 reason = "provider_timeout"
             except ProviderError:
                 reason = "provider_failure"
+            except (ConversationBusy, EffectBusy):
+                reason = "busy"
             except ToolPermissionDenied:
                 reason = "denied"
             except ToolLimitError:
@@ -83,7 +99,7 @@ class Agent:
             else:
                 reason = "ok"
             outcome = progress.finish(reason)
-            request_finished(outcome)
+            request_finished(outcome, control.request_id if control is not None else None)
             return reply, outcome
 
     def _process(self, text: str) -> str:

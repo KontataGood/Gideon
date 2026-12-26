@@ -11,7 +11,7 @@ from gideon.core.outcome import Outcome
 _logger = logging.getLogger("gideon.diagnostics")
 _REASONS = frozenset({
     "ok", "cancelled", "deadline", "provider_timeout", "provider_failure",
-    "denied", "limit", "tool_error", "request_error",
+    "denied", "limit", "tool_error", "request_error", "busy",
 })
 
 
@@ -24,7 +24,7 @@ class Failure(Enum):
 
 def _write(level: int, row: dict) -> None:
     try:
-        if row["event"] == "request_finished":
+        if row["event"] == "request_finished" and not row.get("request_id"):
             row["request_id"] = uuid4().hex
         _logger.log(level, json.dumps(row, separators=(",", ":")))
     except Exception:
@@ -37,7 +37,11 @@ def lifecycle_failure(reason: Failure) -> None:
         _write(logging.ERROR, {"event": "lifecycle", "reason": reason.value})
 
 
-def request_finished(outcome: Outcome) -> None:
+def request_finished(outcome: Outcome, request_id: str | None = None) -> None:
+    if type(request_id) is not str or len(request_id) != 32 or any(
+        c not in "0123456789abcdef" for c in request_id
+    ):
+        request_id = None
     if (
         type(outcome) is not Outcome
         or type(outcome.reason) is not str or outcome.reason not in _REASONS
@@ -48,6 +52,7 @@ def request_finished(outcome: Outcome) -> None:
         return
     _write(logging.INFO if outcome.status == "success" else logging.WARNING, {
         "event": "request_finished",
+        "request_id": request_id,
         "status": outcome.status,
         "reason": outcome.reason,
         "completed": outcome.completed,
