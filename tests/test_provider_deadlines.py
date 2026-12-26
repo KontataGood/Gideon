@@ -104,3 +104,32 @@ def test_ollama_sdk_timeout_reaches_mock_transport(monkeypatch):
     with request_scope(RequestControl(timeout=2, clock=lambda: 0)):
         assert ollama_client.OllamaClient("fake").chat([]) == "ok"
     assert seen == [{"connect": 2, "read": 2, "write": 2, "pool": 2}]
+
+
+@pytest.mark.parametrize("late_failure", [True, False])
+def test_cancel_during_transport_discards_late_result(endpoint, late_failure):
+    client, send, _, _ = endpoint
+    control = RequestControl()
+
+    def respond(**kwargs):
+        control.cancel()
+        if late_failure:
+            raise ConnectionError("SECRET")
+        return object()
+
+    send.side_effect = respond
+    with request_scope(control), pytest.raises(RequestCancelled):
+        client.chat([])
+    send.assert_called_once()
+
+
+def test_second_round_only_receives_remaining_time(endpoint):
+    client, send, options, close = endpoint
+    clock = Mock(return_value=3)
+    response = {"message": {"content": "ok"}} if close else SimpleNamespace(output=[], output_text="ok")
+    send.return_value = response
+    with request_scope(RequestControl(timeout=7, clock=clock)):
+        assert client.chat([]) == "ok"
+        clock.return_value = 8
+        assert client.chat([]) == "ok"
+    assert [call.kwargs["timeout"] for call in options.call_args_list] == [7, 2]

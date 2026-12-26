@@ -129,3 +129,11 @@ def test_cli_timeout_after_effect_reports_partial_without_replay(system, monkeyp
     assert "SECRET" not in output + caplog.text
     assert sdk.chat.call_count == 2
     platform.open_application.assert_called_once_with("SECRET")
+
+
+def test_failure_in_pure_calculator_has_no_uncertain_effect(system):
+    build, ai, platform, _ = system
+    reply, report = build(ai).agent.process_result("calculate 1/0")
+    assert reply is None
+    assert asdict(report) == dict(status="failed", reason="tool_error", completed=0, uncertain=0)
+    assert not platform.mock_calls
