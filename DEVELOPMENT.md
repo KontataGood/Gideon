@@ -26,3 +26,9 @@ revoke <direct|ai> <инструмент> <операция> <точное им�
 ```
 
 Поддерживаются process check, process stop и open_application open. Срок от 1 до 300 секунд. Команда grant запрашивает отдельный одноразовый ответ. Для интеграционного теста в Gideon передаются permissions=manager и confirm_tool=console.confirm вместе, с fake platform. Полный пример в tests/test_permission_console.py. Не подключайте confirm отдельно от менеджера.
+
+## Срок запроса
+
+В доверенном коде можно создать control = RequestControl(timeout=10) из gideon.core.request_control и передать agent.process(text, control=control). Срок в секундах отсчитывается от создания объекта. Для отмены используйте control.cancel() или agent.cancel_current(). Без параметра срок не задаётся. Ожидаемые исключения — RequestCancelled и RequestTimedOut. Отменённый объект повторно не используется.
+
+Проверки выполняются между этапами, после ответа модели, вокруг согласия и после TOOL_STARTED перед инструментом. Они не прерывают блокирующий ввод, уже запущенный инструмент или сетевой вызов. При отмене нельзя считать уже выполненные действия отменёнными. Не повторяйте запрос автоматически.
