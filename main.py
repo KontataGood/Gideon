@@ -13,6 +13,7 @@ logger = logging.getLogger("gideon")
 def main() -> int:
     load_dotenv()
     gideon = None
+    exit_code = 0
 
     try:
         gideon = Gideon()
@@ -44,12 +45,16 @@ def main() -> int:
         print()
     except Exception:
         logger.exception("Gideon failed to start or run.")
-        return 1
+        exit_code = 1
     finally:
         if gideon is not None:
-            gideon.stop()
+            try:
+                gideon.stop()
+            except Exception:
+                logger.exception("Gideon failed to stop.")
+                exit_code = 1
 
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":
