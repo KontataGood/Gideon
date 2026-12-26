@@ -51,73 +51,33 @@ class RequestRouter:
 
         return RouteResult(type=RequestType.AI)
 
-    def _extract_calculation(self, text: str) -> str | None:
-        """
-        Извлекает математическое выражение
-        из простого запроса пользователя.
-        """
-
+    @staticmethod
+    def _argument_after_prefix(text: str, prefixes: tuple[str, ...]) -> str | None:
+        """Сравниваем команду без учёта регистра, сохраняя исходный аргумент."""
         normalized = text.lower()
-
-        prefixes = (
-            "сколько будет ",
-            "посчитай ",
-            "вычисли ",
-            "calculate ",
-        )
-
         for prefix in prefixes:
             if normalized.startswith(prefix):
-                expression = text[len(prefix):].strip()
+                return text[len(prefix):].strip() or None
+        return None
 
-                if self._looks_like_expression(expression):
-                    return expression
-
+    def _extract_calculation(self, text: str) -> str | None:
+        expression = self._argument_after_prefix(
+            text, ("сколько будет ", "посчитай ", "вычисли ", "calculate "),
+        )
+        if expression and self._looks_like_expression(expression):
+            return expression
         return None
 
     def _extract_url(self, text: str) -> str | None:
-        """
-        Извлекает URL из простой команды открытия сайта.
-        """
-
-        normalized = text.lower()
-
-        prefixes = (
-            "открой ",
-            "open ",
-        )
-
-        for prefix in prefixes:
-            if normalized.startswith(prefix):
-                url = text[len(prefix):].strip()
-
-                if url.startswith(("http://", "https://")):
-                    return url
-
+        url = self._argument_after_prefix(text, ("открой ", "open "))
+        if url and url.startswith(("http://", "https://")):
+            return url
         return None
 
     def _extract_application(self, text: str) -> str | None:
-        """
-        Извлекает название приложения
-        из простой команды запуска приложения.
-        """
-
-        normalized = text.lower()
-
-        prefixes = (
-            "открой приложение ",
-            "запусти приложение ",
-            "open application ",
+        return self._argument_after_prefix(
+            text, ("открой приложение ", "запусти приложение ", "open application "),
         )
-
-        for prefix in prefixes:
-            if normalized.startswith(prefix):
-                application = text[len(prefix):].strip()
-
-                if application:
-                    return application
-
-        return None
 
     def _looks_like_expression(self, expression: str) -> bool:
         """

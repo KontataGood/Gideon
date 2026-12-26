@@ -85,3 +85,35 @@ def test_gideon_rejects_empty_model_name(monkeypatch):
     monkeypatch.setattr(assistant_module.PlatformFactory, "create", FakePlatform)
     with pytest.raises(ValueError, match="ai.model"):
         Gideon(ai=FakeAI(), config=InvalidConfig())
+
+
+def test_cli_routes_with_fake_platform_and_ai(monkeypatch, capsys):
+    import main
+
+    calls = []
+
+    class RecordingPlatform(FakePlatform):
+        def open_application(self, application):
+            calls.append(("app", application))
+
+        def open_url(self, url):
+            calls.append(("url", url))
+
+    class RecordingAI(FakeAI):
+        def chat(self, messages, tools=None, think=False):
+            calls.append(("ai", messages[-1]["content"]))
+            return "fake response"
+
+    monkeypatch.setattr(main, "load_dotenv", lambda: None)
+    monkeypatch.setattr(assistant_module.PlatformFactory, "create", RecordingPlatform)
+    monkeypatch.setattr(assistant_module, "load_system_prompt", lambda: "Test")
+    monkeypatch.setattr(main, "Gideon", lambda: Gideon(ai=RecordingAI(), config=FakeConfig()))
+    lines = iter(["", "посчитай 2+2", "open application Fake", "открой https://example.invalid", "Привет", "exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(lines))
+
+    assert main.main() == 0
+    assert calls == [("app", "Fake"), ("url", "https://example.invalid"), ("ai", "Привет")]
+    output = capsys.readouterr().out
+    assert "Gideon: 4\n" in output
+    assert "Gideon: fake response" in output
+    assert "Gideon stopped." in output
