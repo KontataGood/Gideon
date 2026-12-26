@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from math import isfinite
 from threading import Event
 from time import monotonic
+from uuid import uuid4
 
 from gideon.config.timeouts import DEFAULT_TIMEOUTS, Timeouts
 
@@ -29,6 +30,11 @@ class RequestControl:
         self._clock = clock
         self._deadline = None if timeout is None else clock() + timeout
         self._cancelled = Event()
+        self._request_id = uuid4().hex
+
+    @property
+    def request_id(self) -> str:
+        return self._request_id
 
     def cancel(self) -> None:
         self._cancelled.set()

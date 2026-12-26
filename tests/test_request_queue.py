@@ -188,3 +188,73 @@ def test_effect_arbitration_across_queues_and_cancel_before_effect(build, queues
 def test_invalid_bounds(kwargs):
     with pytest.raises(ValueError):
         RequestQueue(**kwargs)
+
+
+def test_cancel_during_action_keeps_completed_count(build, queues):
+    entered, release = Event(), Event()
+    app, platform = build(confirm=lambda *_: True)
+    platform.open_application.side_effect = lambda _: (entered.set(), release.wait(3))
+    queue = queues(workers=1)
+    job = queue.submit(app.agent, "open application Demo")
+    try:
+        assert entered.wait(2)
+        assert queue.cancel(job.request_id)
+    finally:
+        release.set()
+    reply, outcome = job.result(timeout=2)
+    assert reply is None
+    assert (outcome.status, outcome.reason, outcome.completed) == ("partial", "cancelled", 1)
+    platform.open_application.assert_called_once_with("Demo")
+
+
+def test_expired_waiter_releases_capacity_on_submission(build, queues):
+    clock = Mock(return_value=0)
+    entered, release = Event(), Event()
+    app, _ = build(blocked(entered, release))
+    waiter, _ = build()
+    queue = queues(workers=1, capacity=1, clock=clock)
+    queue.submit(app.agent, "hold")
+    try:
+        assert entered.wait(2)
+        expired = queue.submit(waiter.agent, "expired", timeout=1)
+        clock.return_value = 1
+        current = queue.submit(waiter.agent, "calculate 2+2")
+        assert expired.result()[1].reason == "deadline"
+    finally:
+        release.set()
+    assert current.result(timeout=2)[0] == "4"
+    waiter.ai.chat.assert_not_called()
+
+
+def test_effect_failure_releases_slot_and_permissions_are_separate(build, queues):
+    allowed, platform = build(confirm=lambda *_: True)
+    denied, other = build()
+    queue = queues(workers=1)
+    platform.open_application.side_effect = RuntimeError("synthetic failure")
+    first = queue.submit(allowed.agent, "open application Demo")
+    assert first.result(timeout=2)[1].status == "uncertain"
+    second = queue.submit(denied.agent, "open application Demo")
+    assert second.result(timeout=2)[1].reason == "denied"
+    assert not other.mock_calls
+    platform.open_application.assert_called_once()
+
+
+def test_stop_from_worker_and_no_self_join(build, queues):
+    queue = queues(workers=1)
+    seen = []
+
+    def respond(**kwargs):
+        seen.append(queue.stop(timeout=0))
+        return "late"
+
+    app, _ = build(respond)
+    assert queue.submit(app.agent, "test").result(timeout=2)[1].reason == "cancelled"
+    assert seen == [False]
+    assert queue.stop(timeout=2)
+
+
+@pytest.mark.parametrize("invalid", [-1, True, float("nan"), float("inf"), "3"])
+def test_invalid_wait_timeout_rejected(queues, invalid):
+    queue = queues(workers=1)
+    with pytest.raises(ValueError):
+        queue.stop(timeout=invalid)

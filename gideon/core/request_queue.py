@@ -6,11 +6,10 @@ from contextvars import Context
 from dataclasses import dataclass, field
 from threading import Condition, Event, Thread, current_thread
 from time import monotonic
-from uuid import uuid4
 
 from gideon.core.agent import Agent
 from gideon.core.outcome import Outcome
-from gideon.core.request_control import RequestControl
+from gideon.core.request_control import RequestControl, RequestTimedOut
 
 
 class Rejected(RuntimeError):
@@ -23,8 +22,8 @@ def _wait_limit(timeout: float) -> None:
 
 
 class Ticket:
-    def __init__(self):
-        self._id = uuid4().hex
+    def __init__(self, request_id: str):
+        self._id = request_id
         self._ready = Event()
         self._result: tuple[str | None, Outcome] | None = None
 
@@ -50,7 +49,10 @@ class _Job:
     agent: Agent
     text: str
     control: RequestControl
-    ticket: Ticket = field(default_factory=Ticket)
+    ticket: Ticket = field(init=False)
+
+    def __post_init__(self):
+        self.ticket = Ticket(self.control.request_id)
 
 
 class RequestQueue:
@@ -81,6 +83,14 @@ class RequestQueue:
         with self._condition:
             if self._closed:
                 raise Rejected("closed")
+            # No timer thread. Reclaim expired slots before admission and
+            # recheck the same deadline at the worker's first checkpoint.
+            for key, pending in tuple(self._waiting.items()):
+                try:
+                    pending.control.check()
+                except RequestTimedOut:
+                    del self._waiting[key]
+                    pending.ticket._finish((None, Outcome("failed", "deadline", 0, 0)))
             jobs = (*self._running.values(), *self._waiting.values())
             if any(j.agent.conversation_key == agent.conversation_key for j in jobs):
                 raise Rejected("busy")
@@ -127,7 +137,6 @@ class RequestQueue:
             try:
                 result = Context().run(
                     job.agent.process_result, job.text, control=job.control,
-                    request_id=job.ticket.request_id,
                 )
             except Exception:
                 result = (None, Outcome("failed", "request_error", 0, 0))
@@ -147,7 +156,8 @@ class RequestQueue:
             for job in self._running.values():
                 job.control.cancel()
             self._condition.notify_all()
+        if current_thread() in self._workers:
+            return False
         for worker in self._workers:
-            if worker is not current_thread():
-                worker.join(max(0, end - monotonic()))
+            worker.join(max(0, end - monotonic()))
         return all(not worker.is_alive() for worker in self._workers)

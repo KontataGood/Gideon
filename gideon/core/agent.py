@@ -61,14 +61,15 @@ class Agent:
             self._active = control
         try:
             with request_scope(control, self._timeouts):
-                return self._process(text)
+                reply = self._process(text)
+                checkpoint()
+                return reply
         finally:
             with self._lock:
                 self._active = None
 
     def process_result(
         self, text: str, *, control: RequestControl | None = None,
-        request_id: str | None = None,
     ) -> tuple[str | None, Outcome]:
         """Return display text separately from the metadata-only outcome."""
         with track_request() as progress:
@@ -94,7 +95,7 @@ class Agent:
             else:
                 reason = "ok"
             outcome = progress.finish(reason)
-            request_finished(outcome, request_id)
+            request_finished(outcome, control.request_id if control is not None else None)
             return reply, outcome
 
     def _process(self, text: str) -> str:
