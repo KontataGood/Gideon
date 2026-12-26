@@ -1,4 +1,9 @@
+from contextlib import closing
 from typing import Any
+
+import httpx
+
+from gideon.ai.transport import call_once
 
 from gideon.ai.client import AIClient
 from gideon.ai.tool_call import ToolCall, ToolCallBatch
@@ -31,7 +36,8 @@ class OllamaClient(AIClient):
                 ) from error
 
         self._model = model.strip()
-        self._client = client_class(host=host.strip())
+        self._client_class = client_class
+        self._host = host.strip()
 
     def chat(
         self,
@@ -39,13 +45,16 @@ class OllamaClient(AIClient):
         tools: list[dict[str, Any]] | None = None,
         think: bool = False,
     ) -> str | ToolCallBatch:
-        response = self._client.chat(
-            model=self._model,
-            messages=messages,
-            tools=tools or [],
-            think=think,
-        )
+        def send(timeout):
+            # Ollama accepts a timeout on the client, not on chat().
+            with closing(self._client_class(
+                host=self._host, timeout=timeout, follow_redirects=False,
+            )) as client:
+                return client.chat(
+                    model=self._model, messages=messages, tools=tools or [], think=think,
+                )
 
+        response = call_once(send, (httpx.TimeoutException,))
         message = response["message"]
         raw_calls = message.get("tool_calls") or []
 

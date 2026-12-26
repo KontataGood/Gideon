@@ -31,11 +31,24 @@ class RequestControl:
     def cancel(self) -> None:
         self._cancelled.set()
 
-    def check(self) -> None:
+    def remaining(self) -> float | None:
         if self._cancelled.is_set():
             raise RequestCancelled()
-        if self._deadline is not None and not self._clock() < self._deadline:
+        if self._deadline is None:
+            return None
+        seconds = self._deadline - self._clock()
+        if not isfinite(seconds) or seconds <= 0:
             raise RequestTimedOut()
+        return seconds
+
+    def check(self) -> None:
+        self.remaining()
+
+
+def transport_timeout(maximum: float) -> float:
+    control = _current.get()
+    remaining = control.remaining() if control is not None else None
+    return maximum if remaining is None else min(maximum, remaining)
 
 
 # Keep control metadata outside model-supplied tool arguments.

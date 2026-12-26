@@ -2,21 +2,25 @@ import json
 from typing import Any
 
 from gideon.ai.client import AIClient
+from gideon.ai.transport import call_once
 from gideon.ai.tool_call import ToolCall, ToolCallBatch
 
 
 class OpenAIClient(AIClient):
     """Клиент OpenAI. Импорт SDK выполняется только при создании клиента."""
 
+    _timeouts = ()
+
     def __init__(self, api_key: str, model: str):
         try:
-            from openai import OpenAI
+            from openai import APITimeoutError, OpenAI
         except ImportError as error:
             raise RuntimeError(
                 "Для OpenAIClient установите пакет 'openai'."
             ) from error
 
-        self._client = OpenAI(api_key=api_key)
+        self._timeouts = (APITimeoutError,)
+        self._client = OpenAI(api_key=api_key, timeout=60.0, max_retries=0)
         self._model = model
 
     def chat(
@@ -26,10 +30,12 @@ class OpenAIClient(AIClient):
         think: bool = False,
     ) -> str | ToolCallBatch:
         # Параметр think оставлен для совместимости общего интерфейса AIClient.
-        response = self._client.responses.create(
-            model=self._model,
-            input=messages,
-            tools=self._build_tools(tools),
+        schemas = self._build_tools(tools)
+        response = call_once(
+            lambda timeout: self._client.responses.create(
+                model=self._model, input=messages, tools=schemas, timeout=timeout,
+            ),
+            self._timeouts,
         )
 
         calls = [
