@@ -14,6 +14,7 @@ from gideon.ai.manager import AIManager
 from gideon.ai.context import ContextManager
 
 from gideon.core.agent import Agent
+from gideon.core.request_queue import RequestQueue
 from gideon.core.request_router import RequestRouter
 
 from gideon.config.manager import ConfigManager
@@ -151,6 +152,15 @@ class Gideon:
 
         self._stopping = False
         self._cleanup: list[Callable[[], None]] = []
+        self._queue: RequestQueue | None = None
+
+    def own_queue(self, queue: RequestQueue) -> None:
+        """The lifecycle owner transfers one exclusive queue per active cycle."""
+        if not self._running or self._queue is not None:
+            raise RuntimeError("Expected an active cycle without a queue.")
+        if not isinstance(queue, RequestQueue):
+            raise TypeError("Expected a RequestQueue.")
+        self._queue = queue
 
     def register_cleanup(self, release: Callable[[], None]) -> None:
         """Register a synchronous release for the current startup cycle."""
@@ -183,14 +193,21 @@ class Gideon:
         if self._running:
             print("Gideon started.")
 
-    def stop(self):
-        """Останавливает ассистента."""
+    def stop(self, *, timeout: float = 0) -> bool:
+        """False means the owner must retry after synchronous work returns."""
+        if not self._running and self._queue is None:
+            return not self._stopping
 
-        if not self._running:
-            return
-
-        self._running = False
-        self._stopping = True
+        if self._queue is not None:
+            drained = self._queue.stop(timeout=timeout)
+            self._running = False
+            self._stopping = True
+            if not drained:
+                return False
+            self._queue = None
+        else:
+            self._running = False
+            self._stopping = True
         releases, self._cleanup = self._cleanup, []
 
         def notify():
@@ -209,6 +226,7 @@ class Gideon:
         if first_error is not None:
             raise first_error
         print("Gideon stopped.")
+        return True
 
     @property
     def running(self) -> bool:
