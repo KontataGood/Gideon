@@ -111,3 +111,40 @@ def test_channel_loss_and_expiry(rig):
     ask.side_effect = ["list"]
     assert console.manage_once() == "empty"
     assert not platform.mock_calls
+
+
+def test_late_approval_is_rejected(rig, monkeypatch):
+    console, ask, *_ = rig
+    monkeypatch.setattr("gideon.permission_console.monotonic", Mock(side_effect=[0, 30]))
+    ask.side_effect = lambda p: GRANT if p.startswith("permissions>") else approve(p)
+    assert console.manage_once() == "denied"
+    ask.side_effect = ["list"]
+    assert console.manage_once() == "empty"
+
+
+def test_nested_command_is_not_dispatched(rig):
+    console, ask, *_ = rig
+
+    def respond(prompt):
+        if prompt.startswith("permissions>"):
+            return GRANT
+        assert console.manage_once() == "busy"
+        return ""
+
+    ask.side_effect = respond
+    assert console.manage_once() == "denied"
+
+
+def test_expire_while_waiting_for_operation_confirmation(rig):
+    console, ask, app, platform, _, clock = rig
+    ask.side_effect = lambda p: GRANT if p.startswith("permissions>") else approve(p)
+    assert console.manage_once() == "granted"
+
+    def respond(prompt):
+        clock.return_value += 31
+        return approve(prompt)
+
+    ask.side_effect = respond
+    with pytest.raises(ToolPermissionDenied):
+        app.agent.process("open application Demo App")
+    assert not platform.mock_calls
