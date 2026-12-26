@@ -102,3 +102,27 @@ def test_approval_records_no_result_or_arguments(rig):
     assert "Hidden" not in data
     assert json.loads(data)[0]["action"] == "process.check"
     platform.is_process_running.assert_called_once_with("Hidden")
+
+
+def test_late_write_failure_cancels_batch(rig, monkeypatch):
+    create, platform = rig
+    app = create(lambda *_: True)
+    journal = app.tool_executor.journal
+    monkeypatch.setattr(journal, "record", Mock(side_effect=[True, OSError("SECRET")]))
+    with pytest.raises(ToolPermissionDenied):
+        app.tool_executor.execute_ai_batch([
+            ("open_application", {"application": "First"}),
+            ("open_application", {"application": "Second"}),
+        ])
+    assert not platform.mock_calls
+
+
+def test_confirmation_error_is_sanitized(rig):
+    create, platform = rig
+    app = create(Mock(side_effect=RuntimeError("SECRET")))
+    with pytest.raises(ToolPermissionDenied) as error:
+        app.agent.process("open application Demo")
+    data = app.tool_executor.journal.export()
+    assert "SECRET" not in str(error.value) + data
+    assert json.loads(data)[0]["reason"] == "decision_error"
+    assert not platform.mock_calls

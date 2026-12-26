@@ -5,9 +5,11 @@ from typing import Any
 
 from gideon.core.event import Event
 from gideon.core.event_type import EventType
+from gideon.journal import Action, DecisionJournal, Reason
 from gideon.permissions import LocalPermissions, Operation, Origin, Permit, Scope, ToolName
 from gideon.tools.builtin.calculator import CalculatorTool
 from gideon.tools.builtin.open_application import OpenApplicationTool
+from gideon.tools.builtin.open_url import OpenUrlTool
 from gideon.tools.builtin.process import ProcessTool
 from gideon.tools.registry import ToolRegistry
 from gideon.tools.limits import check_batch
@@ -18,6 +20,10 @@ logger = logging.getLogger(__name__)
 
 class ToolPermissionDenied(PermissionError):
     """No explicit permission for this invocation."""
+
+    def __init__(self, message: str, reason: Reason = Reason.DENIED):
+        super().__init__(message)
+        self.reason = reason
 
 
 ConfirmTool = Callable[[str, str, dict[str, Any]], bool]
@@ -31,6 +37,7 @@ class ToolExecutor:
         confirm_tool: ConfirmTool | None = None,
         permissions: LocalPermissions | None = None,
     ):
+        self.journal = DecisionJournal()
         self._permissions = permissions
         self._registry = registry
         self._event_bus = event_bus
@@ -67,19 +74,51 @@ class ToolExecutor:
                     tool.execute(**snapshot)
 
         permits = [self._prepare(source, *item) for item in prepared]
-        if any(p is not None and not p.valid() for p in permits):
-            raise ToolPermissionDenied("Permission changed during preparation.")
+        for (tool, _, args), permit in zip(prepared, permits, strict=True):
+            if permit is not None and not permit.valid():
+                self._record(tool, args, Reason.STALE)
+                raise ToolPermissionDenied("Permission changed during preparation.")
+
+        # Record approvals for the entire batch before the first effect.
+        for tool, _, args in prepared:
+            if type(tool) is not CalculatorTool:
+                self._record(tool, args, Reason.CONFIRMED)
 
         return [
             self._run(*item, permit)
             for item, permit in zip(prepared, permits, strict=True)
         ]
 
+    def _record(self, tool, args, reason: Reason) -> None:
+        action = Action.OTHER
+        if type(tool) is OpenApplicationTool:
+            action = Action.APPLICATION
+        elif type(tool) is OpenUrlTool:
+            action = Action.URL
+        elif type(tool) is ProcessTool:
+            action = {"check": Action.CHECK, "stop": Action.STOP}.get(args["action"], Action.OTHER)
+        try:
+            written = self.journal.record(action, reason)
+        except Exception:
+            written = False
+        if written is not True:
+            raise ToolPermissionDenied("Permission journal unavailable.")
+
     def _prepare(self, source, tool, name, snapshot) -> Permit | None:
+        try:
+            return self._authorize(source, tool, name, snapshot)
+        except ToolPermissionDenied as error:
+            self._record(tool, snapshot, error.reason)
+            raise
+        except Exception:
+            self._record(tool, snapshot, Reason.ERROR)
+            raise ToolPermissionDenied("Permission check failed.") from None
+
+    def _authorize(self, source, tool, name, snapshot) -> Permit | None:
         if type(tool) is CalculatorTool:
             return None
         if self._confirm_tool is None:
-            raise ToolPermissionDenied("Confirmation unavailable.")
+            raise ToolPermissionDenied("Confirmation unavailable.", Reason.NO_CONFIRMATION)
 
         def confirm():
             return self._confirm_tool(source, name, deepcopy(snapshot))
@@ -97,10 +136,10 @@ class ToolExecutor:
                 operation = Operation.OPEN
                 resource = snapshot["application"]
             else:
-                raise ToolPermissionDenied("No permission mapping for this tool.")
+                raise ToolPermissionDenied("No permission mapping for this tool.", Reason.UNSUPPORTED)
             scope = Scope(Origin(source), ToolName(name), operation, resource)
         except ValueError:
-            raise ToolPermissionDenied("Unsupported permission scope.") from None
+            raise ToolPermissionDenied("Unsupported permission scope.", Reason.UNSUPPORTED) from None
 
         permit = self._permissions.prepare(scope, confirm)
         if permit is None:
@@ -116,6 +155,7 @@ class ToolExecutor:
         try:
             # A synchronous event handler may revoke a previously checked grant.
             if permit is not None and not permit.consume():
+                self._record(tool, kwargs, Reason.STALE)
                 raise ToolPermissionDenied("Permission expired or revoked.")
             result = tool.execute(**kwargs)
         except Exception as error:
