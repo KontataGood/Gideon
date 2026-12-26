@@ -138,8 +138,12 @@ class RequestQueue:
                 result = Context().run(
                     job.agent.process_result, job.text, control=job.control,
                 )
-            except Exception:
-                result = (None, Outcome("failed", "request_error", 0, 0))
+            except BaseException:
+                # Agent.process_result has already handled ordinary failures.
+                # A worker interruption cannot leave tickets stranded or
+                # imply it is safe to retry a potentially completed action.
+                self.stop(timeout=0)
+                result = (None, Outcome("uncertain", "worker_interrupted", 0, 1))
             with self._condition:
                 del self._running[key]
                 job.ticket._finish(result)

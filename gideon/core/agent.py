@@ -19,6 +19,10 @@ from gideon.tools.limits import MAX_CALLS, ToolLimitError, check_batch
 logger = logging.getLogger(__name__)
 
 
+class ConversationBusy(RuntimeError):
+    """Another call currently owns this history."""
+
+
 class Agent:
     def __init__(
         self,
@@ -57,7 +61,7 @@ class Agent:
         control = control if control is not None else RequestControl()
         with self._lock:
             if self._active is not None:
-                raise RuntimeError("A request is already using this conversation.")
+                raise ConversationBusy("A request is already using this conversation.")
             self._active = control
         try:
             with request_scope(control, self._timeouts):
@@ -84,7 +88,7 @@ class Agent:
                 reason = "provider_timeout"
             except ProviderError:
                 reason = "provider_failure"
-            except EffectBusy:
+            except (ConversationBusy, EffectBusy):
                 reason = "busy"
             except ToolPermissionDenied:
                 reason = "denied"

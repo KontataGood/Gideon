@@ -258,3 +258,48 @@ def test_invalid_wait_timeout_rejected(queues, invalid):
     queue = queues(workers=1)
     with pytest.raises(ValueError):
         queue.stop(timeout=invalid)
+
+
+def test_worker_interruption_closes_queue_and_resolves_waiters(build, queues):
+    entered, release = Event(), Event()
+
+    def interrupt(**kwargs):
+        entered.set()
+        release.wait(3)
+        raise SystemExit("synthetic")
+
+    first, _ = build(interrupt)
+    second, _ = build()
+    queue = queues(workers=1, capacity=1)
+    running = queue.submit(first.agent, "test")
+    try:
+        assert entered.wait(2)
+        pending = queue.submit(second.agent, "never")
+    finally:
+        release.set()
+    assert running.result(timeout=2)[1].reason == "worker_interrupted"
+    assert pending.result(timeout=2)[1].reason == "cancelled"
+    second.ai.chat.assert_not_called()
+    assert queue.stop(timeout=2)
+
+
+def test_single_worker_fifo_and_no_duplicate_delivery(build, queues):
+    entered, release = Event(), Event()
+    first, _ = build(blocked(entered, release))
+    calls = []
+
+    def respond(messages, **kwargs):
+        calls.append(messages[-1]["content"])
+        return "ok"
+
+    queue = queues(workers=1, capacity=4)
+    queue.submit(first.agent, "hold")
+    try:
+        assert entered.wait(2)
+        jobs = [queue.submit(build(respond)[0].agent, str(i)) for i in range(4)]
+    finally:
+        release.set()
+    for job in jobs:
+        assert job.result(timeout=2)[0] == "ok"
+        assert job.result()[0] == "ok"
+    assert calls == ["0", "1", "2", "3"]
