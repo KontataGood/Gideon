@@ -120,3 +120,23 @@ def test_expiry_while_confirming(manager, clock):
         return True
 
     assert manager.prepare(OPEN, confirm) is None
+
+
+def test_permit_copy_shares_consumption_state(manager):
+    from copy import deepcopy
+
+    manager.grant(STOP, 10)
+    permit = manager.prepare(STOP, lambda: True)
+    copy = deepcopy(permit)
+    assert copy.consume()
+    assert not permit.valid()
+    assert not permit.consume()
+
+
+def test_non_scope_and_invalid_clock_fail_closed(manager, clock):
+    assert manager.prepare("*") is None
+    with pytest.raises(ValueError):
+        manager.grant("*", 10)
+    clock.return_value = float("nan")
+    with pytest.raises(ValueError):
+        manager.grant(CHECK, 10)

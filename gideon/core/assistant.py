@@ -2,6 +2,7 @@ from gideon.core.event import Event
 from gideon.core.event_bus import EventBus
 from gideon.core.event_type import EventType
 
+from gideon.permissions import LocalPermissions
 from gideon.tools.executor import ConfirmTool, ToolExecutor
 from gideon.tools.registry import ToolRegistry
 
@@ -52,6 +53,7 @@ class Gideon:
         config=None,
         *,
         confirm_tool: ConfirmTool | None = None,
+        permissions: LocalPermissions | None = None,
     ):
         self.memory = memory
         self.voice = voice
@@ -120,6 +122,7 @@ class Gideon:
         self.tool_executor = ToolExecutor(
             registry=self.tools,
             confirm_tool=confirm_tool,
+            permissions=permissions,
             event_bus=self.event_bus,
         )
 
