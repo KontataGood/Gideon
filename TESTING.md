@@ -98,3 +98,8 @@ AUTOM_TASK_ROOT=/path/to/autom-task python -B -m pytest -q tests/test_event_cont
 tests/test_event_ingress.py проверяет идентичность источника и квитанций, TTL,
 подмену метаданных и границу UTF-8. tests/test_event_contract.py использует
 тот же EventIngress с синтетическими событиями обеих сторон.
+
+Проверки остановки в tests/test_event_ingress.py используют синтетические часы
+и барьеры на threading.Event. Операции receive, claim и take останавливаются
+между входом и завершением. Проверяются busy, closed, отсутствие выдачи,
+очистка, изоляция экземпляров, TTL и переполнение без вытеснения.

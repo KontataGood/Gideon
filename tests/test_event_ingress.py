@@ -105,3 +105,126 @@ def test_clock_rollback(host):
         ingress.claim(ticket)
     with pytest.raises(Denied, match="closed"):
         receive(host)
+
+
+@pytest.mark.parametrize("phase", ["receive", "claim", "take"])
+def test_host_stop_during_operation(host, phase):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    ingress, _, clock = host
+    waiting = receive(host)
+    entered, release = Event(), Event()
+    cleanup = Mock(wraps=ingress._window.stop)
+    ingress._window.stop = cleanup
+    delivered = []
+
+    def blocked_clock():
+        entered.set()
+        if not release.wait(5):
+            raise AssertionError("test synchronization failed")
+        return 101
+
+    def run():
+        if phase == "receive":
+            receive(host)
+        else:
+            delivered.append(ingress.claim(waiting) if phase == "claim" else ingress.take())
+
+    clock.side_effect = blocked_clock
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        active = pool.submit(run)
+        try:
+            assert entered.wait(2)
+            with pytest.raises(Denied, match="busy"):
+                receive(host)
+            assert ingress.stop() is False
+            assert ingress.stop() is False
+            with pytest.raises(Denied, match="closed"):
+                receive(host)
+            with pytest.raises(Denied, match="closed"):
+                ingress.take()
+            cleanup.assert_not_called()
+        finally:
+            release.set()
+        with pytest.raises(Denied, match="closed"):
+            active.result(timeout=2)
+    assert ingress.stop() is True
+    assert ingress.stop() is True
+    cleanup.assert_called_once_with()
+    assert not delivered and not ingress._pending
+    with pytest.raises(Denied, match="closed"):
+        ingress.claim(waiting)
+
+
+def test_fifo_without_eviction_or_replay(host):
+    ingress, _, clock = host
+    assert ingress.take() is None
+    first = receive(host)
+    second = receive(host)
+    with pytest.raises(Denied, match="full"):
+        receive(host)
+    assert ingress.take().receive_id == first.event_id
+    with pytest.raises(Denied, match="claimed"):
+        ingress.claim(first)
+    assert ingress.take().receive_id == second.event_id
+    assert ingress.take() is None
+    with pytest.raises(Denied, match="full"):
+        receive(host)
+    clock.return_value = 110
+    assert ingress.take() is None
+    receive(host)
+
+
+def test_stop_is_local_and_expired_head_never_delivered(host):
+    ingress, _, clock = host
+    independent = EventIngress(Source(), Kind, clock=clock, capacity=1, ttl_ns=10)
+    receive(host)
+    clock.return_value = 105
+    fresh = receive(host)
+    clock.return_value = 110
+    assert independent.stop() is True
+    with pytest.raises(Denied, match="inactive"):
+        ingress.take()
+    assert ingress.take().receive_id == fresh.event_id
+    receive(host)
+    assert ingress.stop() is True
+    assert not ingress._pending
+
+
+def test_synthetic_host_closes_before_source_cleanup(host):
+    ingress, _, _ = host
+    receive(host)
+    calls = []
+
+    def detach_source():
+        with pytest.raises(Denied, match="closed"):
+            receive(host)
+        calls.append("detached")
+
+    def stop_host():
+        if ingress.stop() and not calls:
+            detach_source()
+
+    stop_host()
+    stop_host()
+    assert calls == ["detached"]
+    with pytest.raises(Denied, match="closed"):
+        ingress.take()
+
+
+def test_reentrant_stop_and_clock_error(host):
+    ingress, _, clock = host
+    receive(host)
+
+    def shutdown():
+        assert ingress.stop() is False
+        raise RuntimeError("synthetic clock failure")
+
+    clock.side_effect = shutdown
+    with pytest.raises(Denied, match="clock"):
+        ingress.take()
+    assert ingress.stop() is True
+    assert not ingress._pending
+    with pytest.raises(Denied, match="closed"):
+        ingress.take()

@@ -1,7 +1,9 @@
 """Local, single-owner ingress for synthetic process events. No dispatch."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from enum import Enum
+from threading import Lock
 from typing import NamedTuple
 from uuid import UUID, uuid4
 
@@ -31,7 +33,37 @@ class EventIngress:
         self._source = source
         self._kinds = kinds
         self._window = ChainWindow(clock=clock, capacity=capacity, ttl_ns=ttl_ns)
-        self._pending: dict[UUID, Envelope] = {}
+        self._pending: dict[UUID, tuple[Receipt, Envelope]] = {}
+        self._gate = Lock()
+        self._busy = self._closed = self._cleaned = False
+
+    @contextmanager
+    def _operation(self) -> Iterator[None]:
+        # Never hold the admission lock across injected code such as the clock.
+        with self._gate:
+            if self._closed:
+                raise Denied("closed")
+            if self._busy:
+                raise Denied("busy")
+            self._busy = True
+        try:
+            yield
+        finally:
+            with self._gate:
+                self._busy = False
+                self._closed |= self._window.closed
+                closed = self._closed
+                if closed:
+                    self._cleanup()
+        if closed:
+            raise Denied("closed")
+
+    def _cleanup(self) -> None:
+        if not self._cleaned:
+            if not self._window.closed:
+                self._window.stop()
+            self._pending.clear()
+            self._cleaned = True
 
     def _prune(self) -> None:
         retained = self._window.retained_roots()
@@ -40,6 +72,10 @@ class EventIngress:
 
     def receive(self, source: Source, kind: Enum, label: str, data: dict) -> Receipt:
         """Call once per original observation. Retain the receipt for retries."""
+        with self._operation():
+            return self._receive(source, kind, label, data)
+
+    def _receive(self, source: Source, kind: Enum, label: str, data: dict) -> Receipt:
         if source is not self._source or type(label) is not str or label != "ProcessWatcher":
             raise Denied("source")
         if type(kind) is not self._kinds or kind.name not in ("PROCESS_STARTED", "PROCESS_STOPPED"):
@@ -58,19 +94,36 @@ class EventIngress:
             ticket, now = self._window.open_received(uuid4())
         finally:
             self._prune()
-        self._pending[ticket.event_id] = Envelope(
+        self._pending[ticket.event_id] = ticket, Envelope(
             ticket.event_id, ticket.root_id, now, kind.name, name,
         )
         return ticket
 
     def claim(self, ticket: Receipt) -> Envelope:
         """Return the frozen snapshot only on the first live delivery attempt."""
+        with self._operation():
+            return self._claim(ticket)
+
+    def take(self) -> Envelope | None:
+        """Claim the oldest pending observation. Never retry a failed claim."""
+        with self._operation():
+            if not self._pending:
+                return None
+            ticket, _ = next(iter(self._pending.values()))
+            return self._claim(ticket)
+
+    def _claim(self, ticket: Receipt) -> Envelope:
         try:
             self._window.claim(ticket)
         finally:
             self._prune()
-        return self._pending.pop(ticket.event_id)
+        return self._pending.pop(ticket.event_id)[1]
 
-    def stop(self) -> None:
-        self._window.stop()
-        self._pending.clear()
+    def stop(self) -> bool:
+        """Close admission immediately. False means an operation is still unwinding."""
+        with self._gate:
+            self._closed = True
+            if self._busy:
+                return False
+            self._cleanup()
+            return True

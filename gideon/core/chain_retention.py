@@ -43,6 +43,10 @@ class ChainWindow:
         self._entries: dict[UUID, _Entry] = {}
         self._closed = False
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
     def stop(self) -> None:
         self._closed = True
         self._entries.clear()
