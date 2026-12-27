@@ -65,6 +65,17 @@ def main():
         data = read_text(header, stream, b"text")
         if data is None:
             return 2
+        if sys.argv[1:] == ["--offline-sdk"]:
+            import runpy
+            from pathlib import Path
+
+            try:
+                fixture = runpy.run_path(str(Path(__file__).with_name("_offline_ollama.py")))
+                fixture["exercise"](data[2] == ERROR_SAMPLE)
+            except Exception:
+                return 2
+            if data[2] != ERROR_SAMPLE:
+                data = (data[0], data[1], SAMPLES[1])
         reply = (failure_frame(data[0], data[1]) if data[2] == ERROR_SAMPLE
                  else text_frame(b"done", *data))
         sys.stdout.buffer.write(reply)

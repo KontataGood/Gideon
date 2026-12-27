@@ -123,6 +123,8 @@ class _Windows:
             args = [sys.executable, "-I", "-S", str(worker)]
             if supervisor is None:
                 args.append("--job-probe")
+            elif supervisor.offline_sdk:
+                args.append("--offline-sdk")
             cmd = c.create_unicode_buffer(subprocess.list2cmdline(args))
             env = c.create_unicode_buffer("SystemRoot=" + os.environ["SystemRoot"] + "\0")
             _check(self.k.CreateProcessW(sys.executable, cmd, None, None, True,
@@ -167,7 +169,8 @@ def probe(*, drop_job: bool):
 class _JobChild:
     """One supervisor, then at most one retained owner. Never reopen by PID."""
 
-    def __init__(self):
+    def __init__(self, *, offline_sdk=False):
+        self.offline_sdk = offline_sdk
         self.api = _Windows()
         self.job = self.process = self.returncode = None
         self._started = False

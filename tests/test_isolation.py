@@ -690,13 +690,16 @@ def test_text_response_mismatch_no_replay(monkeypatch, field, caplog):
 
 @pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
 @pytest.mark.parametrize("failure", [False, True])
-def test_queued_text_result(tracked, failure, caplog):
+@pytest.mark.parametrize("offline_sdk", [False, True])
+def test_queued_text_result(tracked, failure, offline_sdk, caplog, monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", "must-not-inherit")
+    monkeypatch.setenv("HTTPS_PROXY", "must-not-inherit")
     make, _, _ = tracked
     instance = agent()
     results = []
 
     def adapter(**_):
-        result = isolation.queued_text(simulate_error=failure)
+        result = isolation.queued_text(simulate_error=failure, offline_sdk=offline_sdk)
         results.append(result)
         if result.status is not isolation.TextStatus.SUCCESS:
             raise isolation.ProviderError("Synthetic failure.")
@@ -765,3 +768,24 @@ def test_text_uncertain_delivery(monkeypatch, case, caplog):
     assert launch.call_count == child.stdin.write.call_count == int(case != "before")
     assert "SECRET" not in repr(result) + caplog.text
     assert "Traceback" not in caplog.text
+
+
+@pytest.mark.parametrize("event", ["socket.__new__", "socket.getaddrinfo", "socket.connect"])
+def test_sdk_fixture_denies_network_events(event):
+    from gideon.ai._offline_ollama import _audit
+
+    with pytest.raises(PermissionError, match="^Offline fixture$"):
+        _audit(event, ("SECRET",))
+
+
+def test_sdk_switch_cannot_be_a_module_or_path(monkeypatch):
+    from gideon.core import request_control, request_queue
+
+    launch = Mock()
+    monkeypatch.setattr(isolation.subprocess, "Popen", launch)
+    monkeypatch.setattr(request_queue, "in_queue_request", lambda: True)
+    with request_control.request_scope(request_control.RequestControl()):
+        for value in ("ollama", "other.py", 1, None):
+            with pytest.raises(ValueError):
+                isolation.queued_text(offline_sdk=value)
+    launch.assert_not_called()
