@@ -71,7 +71,7 @@ def main():
 
             try:
                 fixture = runpy.run_path(str(Path(__file__).with_name("_offline_ollama.py")))
-                fixture["exercise"](data[2] == ERROR_SAMPLE)
+                fixture["exercise"](data[2] == ERROR_SAMPLE, hold=data[2] == SAMPLES[1])
             except Exception:
                 return 2
             if data[2] != ERROR_SAMPLE:
