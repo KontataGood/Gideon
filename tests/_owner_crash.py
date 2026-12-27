@@ -107,7 +107,7 @@ def windows_owner(running):
     api = _Windows()
     with _guard(api) as (process, _):
         if running:
-            api.input.write(b"v1 stall " + b"a" * 32 + b"\n")
+            api.input.write(b"v2 stall " + b"a" * 32 + b" " + b"b" * 16 + b"\n")
             assert read(api.output, 1) == b"R"
         os.write(1, struct.pack("<QQ", process, msvcrt.get_osfhandle(api.input.fileno())))
         assert read(sys.stdin, 1) == b"X"

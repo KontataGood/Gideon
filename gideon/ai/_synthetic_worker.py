@@ -5,13 +5,22 @@ import sys
 from threading import Thread
 
 
+FRAME_LIMIT = 64
+
+
+def parse_request(frame):
+    if type(frame) is not bytes or len(frame) > FRAME_LIMIT:
+        return None
+    match = re.fullmatch(rb"v2 (echo|stall) ([0-9a-f]{32}) ([0-9a-f]{16})\n", frame)
+    return match.groups() if match else None
+
+
 def main():
     stream = sys.stdin.buffer.raw  # no buffered lock held at interpreter shutdown
-    frame = stream.readline(65)
-    match = re.fullmatch(rb"v1 (echo|stall) ([0-9a-f]{32})\n", frame)
-    if not match:
+    request = parse_request(stream.readline(FRAME_LIMIT + 1))
+    if request is None:
         return 2
-    mode, uid = match.groups()
+    mode, uid, invocation = request
     if mode == b"stall":
         trailing = []
         reader = Thread(target=lambda: trailing.append(stream.read(1)), daemon=True)
@@ -25,7 +34,7 @@ def main():
         return 3 if trailing == [b""] else 2
     if stream.read(1) != b"":
         return 2
-    sys.stdout.buffer.write(b"v1 ok " + uid + b"\n")
+    sys.stdout.buffer.write(b"v2 ok echo " + uid + b" " + invocation + b"\n")
     return 0
 
 

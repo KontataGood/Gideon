@@ -7,9 +7,11 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from secrets import token_hex
 from threading import Lock
 from time import monotonic
 
+from gideon.ai._synthetic_worker import FRAME_LIMIT
 from gideon.ai.transport import ProviderError, ProviderTimeout
 from gideon.core.request_control import checkpoint, current_request_id, transport_timeout
 
@@ -94,8 +96,9 @@ def _finish(child):
     raise ChildExitUnconfirmed("Synthetic child exit unconfirmed.")
 
 
-def _valid_reply(frame: bytes, uid: bytes) -> bool:
-    return len(frame) <= 64 and frame == b"v1 ok " + uid + b"\n"
+def _valid_reply(frame: bytes, identity: bytes) -> bool:
+    return (type(frame) is bytes and len(frame) <= FRAME_LIMIT
+            and identity.startswith(b"echo ") and frame == b"v2 ok " + identity + b"\n")
 
 
 def _admit_linux(child, deadline):
@@ -148,7 +151,8 @@ def supervise_synthetic(request_id: str, *, mode: str, timeout: float,
 
 def _supervise(request_id, mode, timeout, guarded):
     uid = request_id.encode("ascii")
-    frame = b"v1 " + mode.encode("ascii") + b" " + uid + b"\n"
+    identity = b" ".join((mode.encode("ascii"), uid, token_hex(8).encode("ascii")))
+    frame = b"v2 " + identity + b"\n"
     active = current_request_id()
     if active is not None and active != request_id:
         raise ValueError("Request ID mismatch.")
@@ -177,7 +181,8 @@ def _supervise(request_id, mode, timeout, guarded):
             admitted = not guarded or _admit_linux(child, deadline)
         checkpoint()
         if admitted and monotonic() < deadline:
-            child.stdin.write(frame)
+            if child.stdin.write(frame) != len(frame):
+                raise ProviderError("Incomplete synthetic dispatch.")
             if mode == "stall":
                 child.stdin.flush()  # EOF releases the worker on owner loss or cleanup.
             else:
@@ -188,10 +193,14 @@ def _supervise(request_id, mode, timeout, guarded):
                 if remaining <= 0:
                     break
                 if _wait(child, min(remaining, 0.02)):
-                    reply = child.stdout.read(65)
+                    reply = child.stdout.read(FRAME_LIMIT + 1)
+                    valid = (child.returncode == 0 and _valid_reply(reply, identity)
+                             and child.stdout.read(1) == b"")
                     if monotonic() < deadline:
-                        status = "ok" if child.returncode == 0 and _valid_reply(reply, uid) else "invalid"
+                        status = "ok" if valid else "invalid"
                     break
+    except BrokenPipeError:
+        raise ProviderError("Synthetic pipe closed.") from None
     finally:
         if not windows or child.attached:
             shutdown = _cleanup(child, request_id)
