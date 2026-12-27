@@ -48,13 +48,10 @@ class EventIngress:
             self._busy = True
         try:
             yield
-        except Denied as error:
-            if error.args == ("clock",):
-                self.stop()
-            raise
         finally:
             with self._gate:
                 self._busy = False
+                self._closed |= self._window.closed
                 closed = self._closed
                 if closed:
                     self._cleanup()
@@ -63,7 +60,8 @@ class EventIngress:
 
     def _cleanup(self) -> None:
         if not self._cleaned:
-            self._window.stop()
+            if not self._window.closed:
+                self._window.stop()
             self._pending.clear()
             self._cleaned = True
 
