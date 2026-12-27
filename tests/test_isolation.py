@@ -33,7 +33,10 @@ def test_owned_child(monkeypatch, mode, timeout, status):
         if mode == "echo":
             assert result.shutdown == "exited"
         else:
-            assert result.shutdown in ("terminate", "kill")
+            if result.shutdown in ("grace", "exited"):
+                assert child.returncode == 3
+            else:
+                assert result.shutdown in ("terminate", "kill")
     finally:
         for child in children:
             if child.poll() is None:
@@ -304,3 +307,33 @@ def test_late_confirmation_does_not_target_replacement(monkeypatch):
     new.terminate.assert_not_called()
     new.kill.assert_not_called()
     assert launch.call_count == 2
+
+
+@pytest.mark.parametrize("extra, code", [(b"", 3), (b"x", 2)])
+def test_loss_of_only_writer(monkeypatch, extra, code):
+    # Keep the process handle for cleanup, drop only the owner's IPC endpoint.
+    children = []
+
+    wait = isolation._wait
+
+    def drop_writer(child, timeout):
+        if children:
+            return wait(child, timeout)
+        children.append(child)
+        assert not child.stdin.closed
+        child.stdin.write(extra)
+        child.stdin.close()
+        assert child.wait(timeout=2) == code
+        assert child.stdout.peek(1) == b""
+        return True
+
+    monkeypatch.setattr(isolation, "_wait", drop_writer)
+    try:
+        result = isolation.supervise_synthetic(UID, mode="stall", timeout=3)
+        assert result.status == "invalid" and result.shutdown == "exited"
+        assert len(children) == 1
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)

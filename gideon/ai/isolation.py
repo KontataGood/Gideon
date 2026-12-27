@@ -134,7 +134,10 @@ def _supervise(request_id, mode, timeout):
         checkpoint()
         if monotonic() < deadline:
             child.stdin.write(frame)
-            child.stdin.close()
+            if mode == "stall":
+                child.stdin.flush()  # EOF releases the worker on owner loss or cleanup.
+            else:
+                child.stdin.close()
             while True:
                 checkpoint()
                 remaining = deadline - monotonic()
