@@ -144,7 +144,7 @@ def probe(*, drop_job: bool):
     import msvcrt
     api = _Windows()
     with _guard(api) as (child, release):
-        frame = b"v1 stall " + b"a" * 32 + b"\n"
+        frame = b"v2 stall " + b"a" * 32 + b" " + b"b" * 16 + b"\n"
         if api.input.write(frame) != len(frame):
             raise RuntimeError("Short probe write")
         deadline = monotonic() + 3

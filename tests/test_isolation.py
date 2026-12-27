@@ -58,9 +58,13 @@ def test_invalid_before_spawn(monkeypatch, uid, mode, timeout):
 
 
 def test_strict_response():
-    valid = b"v1 ok " + UID.encode() + b"\n"
-    for frame in (valid[:-1], valid * 2, b"x" * 65, valid.replace(b"ab", b"cd")):
-        assert not isolation._valid_reply(frame, UID.encode())
+    identity = b"echo " + UID.encode() + b" " + b"1" * 16
+    valid = b"v2 ok " + identity + b"\n"
+    assert isolation._valid_reply(valid, identity)
+    for frame in (valid[:-1], valid * 2, b"x" * 65, valid.replace(b"ab", b"cd"),
+                  valid.replace(b"echo", b"stall"), valid.replace(b"v2", b"v1"),
+                  valid.replace(b"1", b"0"), valid + b"\x00"):
+        assert not isolation._valid_reply(frame, identity)
 
 
 def test_kill_escalation_on_double():
@@ -289,7 +293,10 @@ def test_late_confirmation_does_not_target_replacement(monkeypatch):
     old.stdin.write.side_effect = BrokenPipeError()
     old.wait.side_effect = isolation.subprocess.TimeoutExpired("fake", 0)
     new.poll.return_value = new.returncode = 0
-    new.stdout.read.return_value = b"v1 ok " + b"cd" * 16 + b"\n"
+    new.stdin.write.side_effect = len
+    new.stdout.read.side_effect = lambda size: (
+        b"" if size == 1 else b"v2 ok " + new.stdin.write.call_args.args[0][3:]
+    )
     launch = Mock(side_effect=[old, new])
     monkeypatch.setattr(isolation.subprocess, "Popen", launch)
     try:
@@ -480,6 +487,7 @@ def job_double(monkeypatch):
     api = Mock()
     api.create.return_value = "job"
     api.input.closed = False
+    api.input.write.side_effect = len
     api.member.return_value = True
     api.win.WaitForSingleObject.return_value = 258
     api.win.GetExitCodeProcess.return_value = 98
@@ -559,3 +567,50 @@ def test_owner_boundary(role, phase):
     env = {"SystemRoot": os.environ["SystemRoot"]} if sys.platform == "win32" else {}
     subprocess.run([sys.executable, "-I", "-S", str(script), role, phase],
                    env=env, stdin=subprocess.DEVNULL, check=True, timeout=20)
+
+
+def test_v2_request_is_closed_and_bounded():
+    from gideon.ai._synthetic_worker import parse_request
+
+    uid, invocation = UID.encode(), b"0" * 16
+    valid = b"v2 echo " + uid + b" " + invocation + b"\n"
+    assert parse_request(valid) == (b"echo", uid, invocation)
+    for bad in (valid[:-1], valid + valid, valid.replace(b"v2", b"v1"),
+                valid.replace(b"echo", b"path"), valid.replace(b"echo", b"exec"),
+                valid.replace(uid, uid.upper()), valid.replace(invocation, b"x"),
+                valid + b"SECRET", b"x" * 65):
+        assert parse_request(bad) is None
+
+
+@pytest.mark.parametrize("failure", ["stale", "trailing", "oversize", "lost", "short"])
+def test_uncertain_ipc_never_resends_or_logs_frames(monkeypatch, caplog, failure):
+    child = Mock(returncode=0)
+    child.stdin.closed = False
+    child.stdin.write.side_effect = len if failure != "short" else lambda frame: 1
+    child.poll.return_value = 0
+
+    def read(size):
+        if failure == "lost":
+            raise BrokenPipeError("SECRET")
+        if failure == "oversize":
+            return b"SECRET" + b"x" * 59
+        if size == 1:
+            return b"!"
+        sent = child.stdin.write.call_args.args[0]
+        identity = sent[3:]
+        if failure == "stale":
+            identity = identity[:-17] + b"1" * 16 + b"\n"
+        return b"v2 ok " + identity
+
+    child.stdout.read.side_effect = read
+    launch = Mock(return_value=child)
+    monkeypatch.setattr(isolation, "token_hex", lambda _: "0" * 16)
+    monkeypatch.setattr(isolation.subprocess, "Popen", launch)
+    reply, outcome = agent("echo").process_result("SECRET")
+    assert reply is None and outcome.status == "failed"
+    assert outcome.reason == "provider_failure"
+    launch.assert_called_once()
+    child.stdin.write.assert_called_once()
+    assert b"SECRET" not in child.stdin.write.call_args.args[0]
+    assert "SECRET" not in caplog.text and "v2 ok" not in caplog.text
+    assert all(call.args[0] <= 65 for call in child.stdout.read.call_args_list)
