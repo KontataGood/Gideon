@@ -238,3 +238,106 @@ def test_file_cannot_silently_ignore_literal_strict_key(tmp_path, source):
     path.write_text(source, encoding="utf-8")
     with pytest.raises(ValueError, match="strict_shutdown"):
         assistant.ConfigManager(path)
+
+
+# ADR local transfer proposal. Only the test host holds the approval channel.
+_LOCAL = "http://127.0.0.1:1/api/chat"
+_BODY = b'{"model":"fixture:v1","stream":false,"messages":[{"role":"user","content":"ping"}]}'
+
+
+@pytest.fixture
+def transfer_host():
+    from threading import Lock
+    from gideon.permissions import Permit
+
+    state = SimpleNamespace(now=0, post=Mock())
+    lock = Lock()
+    active = approved_call = None
+
+    def revoke():
+        nonlocal active
+        with lock:
+            active = None
+
+    def approve(call, confirmed):
+        nonlocal active, approved_call
+        with lock:
+            active = None
+            if confirmed is not True:
+                return
+            expires = state.now + 5
+
+            def valid():
+                return active is permit and state.now < expires
+
+            def consume():
+                nonlocal active
+                if not valid():
+                    return False
+                active = None
+                return True
+
+            permit = Permit(valid, consume)
+            active = permit
+            approved_call = call
+
+    def attempt(call, endpoint, body):
+        with lock:
+            if (active is None or call is not approved_call
+                    or type(endpoint) is not str or endpoint != _LOCAL
+                    or type(body) is not bytes or body != _BODY
+                    or not active.valid() or not active.consume()):
+                return False
+        state.post(endpoint, body)
+        return True
+
+    return state, approve, revoke, attempt
+
+
+@pytest.mark.parametrize("case", [
+    "missing", "denied", "truthy", "expired", "revoked", "reissued", "other_call",
+    "external", "port", "query", "model", "content", "tools", "self_grant", "mutable",
+])
+def test_local_transfer_denies_before_post(transfer_host, case):
+    state, approve, revoke, attempt = transfer_host
+    call = object()
+    if case != "missing":
+        approve(call, {"denied": False, "truthy": 1}.get(case, True))
+    if case == "expired":
+        state.now = 5
+    elif case == "revoked":
+        revoke()
+    elif case == "reissued":
+        approve(object(), True)
+    elif case == "other_call":
+        call = object()
+    endpoint = {
+        "external": "https://example.invalid/api/chat",
+        "port": _LOCAL.replace(":1/", ":2/"),
+        "query": _LOCAL + "?extra",
+    }.get(case, _LOCAL)
+    body = {
+        "model": _BODY.replace(b"v1", b"v2"),
+        "content": _BODY.replace(b"ping", b"pong"),
+        "tools": _BODY[:-1] + b',"tools":[]}',
+        "self_grant": _BODY[:-1] + b',"approved":true}',
+        "mutable": bytearray(_BODY),
+    }.get(case, _BODY)
+    assert attempt(call, endpoint, body) is False
+    state.post.assert_not_called()
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_local_transfer_consumes_before_dispatch(transfer_host, lost):
+    state, approve, _, attempt = transfer_host
+    call = object()
+    approve(call, True)
+    state.now = 4
+    if lost:
+        state.post.side_effect = TimeoutError
+        with pytest.raises(TimeoutError):
+            attempt(call, _LOCAL, _BODY)
+    else:
+        assert attempt(call, _LOCAL, _BODY)
+    assert not attempt(call, _LOCAL, _BODY)
+    state.post.assert_called_once_with(_LOCAL, _BODY)
