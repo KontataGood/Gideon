@@ -8,6 +8,7 @@ class ToolCall:
 
     tool_name: str
     arguments: dict[str, Any]
+    call_id: str | None = None
 
 
 @dataclass(frozen=True)
