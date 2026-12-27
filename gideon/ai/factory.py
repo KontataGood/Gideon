@@ -7,6 +7,7 @@ class AIFactory:
         provider: str,
         model: str,
         api_key: str | None = None,
+        *, queued: bool = False,
     ) -> AIClient:
         if not isinstance(provider, str) or not provider.strip():
             raise ValueError("AI provider must be a non-empty string.")
@@ -19,6 +20,6 @@ class AIFactory:
         if provider == "ollama":
             from gideon.ai.ollama_client import OllamaClient
 
-            return OllamaClient(model=model)
+            return OllamaClient(model=model, queued=queued)
 
         raise ValueError(f"Unsupported AI provider: {provider}")

@@ -753,3 +753,33 @@ def test_queued_openai_responses(mode, reason, build, queues, monkeypatch):
         assert [item["output"] for item in items[2:]] == ["4", "9"]
     else:
         executor.assert_not_called()
+
+
+def test_factory_queued_ollama_host_stop(build, queues, monkeypatch):
+    import asyncio
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from gideon.ai.factory import AIFactory
+
+    entered = Event()
+
+    async def send(**kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    sdk = Mock(chat=AsyncMock(side_effect=send), close=AsyncMock())
+    monkeypatch.setitem(sys.modules, "ollama", SimpleNamespace(AsyncClient=Mock(return_value=sdk)))
+    client = AIFactory.create_client("ollama", "fake", queued=True)
+    host, platform = build(client.chat)
+    queue = queues(workers=1)
+    host.start()
+    host.own_queue(queue)
+    ticket = queue.submit(host.agent, "hold", timeout=5)
+    assert entered.wait(2)
+    assert host.stop(timeout=2)
+    assert ticket.result()[1].reason == "cancelled"
+    assert host.stop()
+    sdk.chat.assert_awaited_once()
+    sdk.close.assert_awaited_once()
+    assert not platform.mock_calls
