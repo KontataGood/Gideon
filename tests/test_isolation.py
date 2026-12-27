@@ -614,3 +614,75 @@ def test_uncertain_ipc_never_resends_or_logs_frames(monkeypatch, caplog, failure
     assert b"SECRET" not in child.stdin.write.call_args.args[0]
     assert "SECRET" not in caplog.text and "v2 ok" not in caplog.text
     assert all(call.args[0] <= 65 for call in child.stdout.read.call_args_list)
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
+@pytest.mark.parametrize("sample", [0, 1])
+def test_guarded_text_probe(sample, tracked):
+    result = isolation.probe_text(UID, sample=sample, timeout=3)
+    assert result == isolation.Result(UID, "ok", "exited")
+
+
+@pytest.mark.parametrize("sample", [-1, 2, True, "SECRET", None])
+def test_text_probe_never_accepts_free_text(monkeypatch, sample):
+    launch = Mock()
+    monkeypatch.setattr(isolation.subprocess, "Popen", launch)
+    with pytest.raises(ValueError, match="^Unknown synthetic sample.$"):
+        isolation.probe_text(UID, sample=sample, timeout=1)
+    with pytest.raises(ValueError):
+        isolation.supervise_synthetic(UID, mode="text", timeout=1)
+    launch.assert_not_called()
+
+
+def test_text_length_checked_before_read():
+    from gideon.ai import _synthetic_worker as wire
+
+    stream = Mock()
+    prefix = b"v3 text " + UID.encode() + b" " + b"0" * 16 + b" "
+    for size in (b"0", b"-1", b"01", b"257", b"999", b"9" * 500):
+        assert wire.read_text(prefix + size + b"\n", stream, b"text") is None
+    for header in (prefix.replace(b"v3", b"v4"), prefix.replace(b"text", b"done"),
+                   prefix.replace(b"ab", b"AB"), prefix + b"extra "):
+        assert wire.read_text(header + b"1\n", stream, b"text") is None
+    stream.read.assert_not_called()
+
+
+def test_text_utf8_and_exact_eof():
+    from io import BytesIO
+    from gideon.ai import _synthetic_worker as wire
+
+    uid, call = UID.encode(), b"0" * 16
+    frame = wire.text_frame(b"text", uid, call, wire.SAMPLES[1])
+    header, body = frame.split(b"\n", 1)
+    assert len(body) == wire.TEXT_LIMIT == 256
+    assert wire.read_text(header + b"\n", BytesIO(body), b"text") == (uid, call, "Я" * 128)
+    for bad in (body[:-1], body + b"x", body * 2, b"X" * 256,
+                body[:-2] + b"\xc0\xaf", body[:-3] + b"\xed\xa0\x80"):
+        assert wire.read_text(header + b"\n", BytesIO(bad), b"text") is None
+    with pytest.raises(ValueError, match="^Invalid synthetic frame.$"):
+        wire.text_frame(b"text", uid, call, "SECRET\ud800")
+
+
+@pytest.mark.parametrize("field", ["request", "call", "sample", "invalid"])
+def test_text_response_mismatch_no_replay(monkeypatch, field, caplog):
+    from io import BytesIO
+    from gideon.ai import _synthetic_worker as wire
+
+    child = Mock(returncode=0)
+    child.stdin.write.side_effect = len
+    child.stdin.closed = False
+    child.poll.return_value = 0
+    uid = b"c" * 32 if field == "request" else UID.encode()
+    call = b"1" * 16 if field == "call" else b"0" * 16
+    frame = wire.text_frame(b"done", uid, call, wire.SAMPLES[int(field == "sample")])
+    child.stdout = BytesIO(frame if field != "invalid" else b"SECRET\xff\n")
+    launch = Mock(return_value=child)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(isolation, "_admit_linux", lambda *_: True)
+    monkeypatch.setattr(isolation, "token_hex", lambda _: "0" * 16)
+    monkeypatch.setattr(isolation.subprocess, "Popen", launch)
+    result = isolation.probe_text(UID, sample=0, timeout=1)
+    assert result.status == "invalid" and child.stdout.closed
+    launch.assert_called_once()
+    child.stdin.write.assert_called_once()
+    assert "SECRET" not in repr(result) + caplog.text
