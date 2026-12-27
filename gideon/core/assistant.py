@@ -15,7 +15,7 @@ from gideon.ai.manager import AIManager
 from gideon.ai.context import ContextManager
 
 from gideon.core.agent import Agent
-from gideon.core.request_queue import RequestQueue, Ticket
+from gideon.core.request_queue import RequestQueue, Ticket, validate_wait_limit
 from gideon.core.request_router import RequestRouter
 
 from gideon.config.manager import ConfigManager
@@ -154,7 +154,8 @@ class Gideon:
             timeouts=timeouts,
         )
 
-        self._transition = Lock()
+        self._state = Lock()
+        self._transition = False
         self._running = False
 
         self._stopping = False
@@ -174,39 +175,47 @@ class Gideon:
 
     def own_queue(self, queue: RequestQueue) -> None:
         """The lifecycle owner transfers one exclusive queue per active cycle."""
-        if not self._running or self._queue is not None:
-            raise RuntimeError("Expected an active cycle without a queue.")
-        if not isinstance(queue, RequestQueue):
-            raise TypeError("Expected a RequestQueue.")
-        self._queue = queue
+        with self._state:
+            if not self._running or self._queue is not None:
+                raise RuntimeError("Expected an active cycle without a queue.")
+            if not isinstance(queue, RequestQueue):
+                raise TypeError("Expected a RequestQueue.")
+            queue.claim_owner()
+            self._queue = queue
 
     def register_cleanup(self, release: Callable[[], None]) -> None:
         """Register a synchronous release for the current startup cycle."""
-        if not self._running:
-            raise RuntimeError("No active lifecycle.")
-        if not callable(release):
-            raise TypeError("Expected a cleanup callback.")
-        self._cleanup.append(release)
+        with self._state:
+            if not self._running:
+                raise RuntimeError("No active lifecycle.")
+            if not callable(release):
+                raise TypeError("Expected a cleanup callback.")
+            self._cleanup.append(release)
 
     def start(self):
         """Запускает ассистента."""
 
-        if not self._transition.acquire(blocking=False):
-            raise RuntimeError("Lifecycle transition in progress.")
+        with self._state:
+            if self._transition:
+                raise RuntimeError("Lifecycle transition in progress.")
+            self._transition = True
         try:
             self._start()
         finally:
-            self._transition.release()
+            with self._state:
+                self._transition = False
 
     def _start(self):
-        if self._stopping:
-            raise RuntimeError("Shutdown in progress.")
-        if self._running:
-            return
+        with self._state:
+            if self._stopping:
+                raise RuntimeError("Shutdown in progress.")
+            if self._running:
+                return
 
-        if self._queued:
-            self._queue = RequestQueue(workers=1, capacity=0)
-        self._running = True
+            if self._queued:
+                self._queue = RequestQueue(workers=1, capacity=0)
+                self._queue.claim_owner()
+            self._running = True
 
         try:
             self.event_bus.publish(Event(type=EventType.SYSTEM_STARTED, data={}))
@@ -226,28 +235,31 @@ class Gideon:
 
     def stop(self, *, timeout: float = 0) -> bool:
         """False means retry after the current transition or worker returns."""
-        if not self._transition.acquire(blocking=False):
-            return False
+        with self._state:
+            if self._transition:
+                return False
+            self._transition = True
         try:
             return self._stop(timeout=timeout)
         finally:
-            self._transition.release()
+            with self._state:
+                self._transition = False
 
     def _stop(self, *, timeout: float) -> bool:
-        if not self._running and self._queue is None:
-            return not self._stopping
+        with self._state:
+            if not self._running and self._queue is None:
+                return not self._stopping
+            queue = self._queue
+            if queue is not None:
+                validate_wait_limit(timeout)
+            self._running = False
+            self._stopping = True
 
-        if self._queue is not None:
-            drained = self._queue.stop(timeout=timeout)
-            self._running = False
-            self._stopping = True
-            if not drained:
-                return False
+        if queue is not None and not queue.stop(timeout=timeout):
+            return False
+        with self._state:
             self._queue = None
-        else:
-            self._running = False
-            self._stopping = True
-        releases, self._cleanup = self._cleanup, []
+            releases, self._cleanup = self._cleanup, []
 
         def notify():
             self.event_bus.publish(Event(type=EventType.SYSTEM_STOPPED, data={}))
@@ -261,7 +273,8 @@ class Gideon:
                     if first_error is None:
                         first_error = error
         finally:
-            self._stopping = False
+            with self._state:
+                self._stopping = False
         if first_error is not None:
             raise first_error
         print("Gideon stopped.")

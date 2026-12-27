@@ -159,3 +159,82 @@ def test_transition_has_one_owner(app, starting):
     assert not app.running
     app.start()
     assert app.stop()
+
+
+def test_resource_admission_closes_before_queue_wait(app):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event as Signal
+    from gideon.core.request_queue import RequestQueue
+
+    entered, release = Signal(), Signal()
+    early, late = Mock(), Mock()
+    queue = Mock(spec=RequestQueue)
+
+    def drain(**kwargs):
+        entered.set()
+        assert release.wait(3)
+        return True
+
+    queue.stop.side_effect = drain
+    app.start()
+    app.own_queue(queue)
+    app.register_cleanup(early)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        stopping = pool.submit(app.stop)
+        try:
+            assert entered.wait(2)
+            with pytest.raises(RuntimeError):
+                pool.submit(app.register_cleanup, late).result(timeout=1)
+            with pytest.raises(RuntimeError):
+                app.submit("late")
+            assert not app.running
+        finally:
+            release.set()
+        assert stopping.result(timeout=2)
+    assert app.stop()
+    early.assert_called_once()
+    late.assert_not_called()
+
+
+def test_queue_transfer_is_exclusive_and_terminal(app):
+    from gideon.core.request_queue import RequestQueue
+
+    other = assistant.Gideon(ai=Mock(), config=FakeConfig())
+    queue = RequestQueue()
+    app.start()
+    other.start()
+    app.own_queue(queue)
+    try:
+        with pytest.raises(RuntimeError):
+            other.own_queue(queue)
+    finally:
+        assert app.stop()
+        assert other.stop()
+    app.start()
+    try:
+        with pytest.raises(RuntimeError):
+            app.own_queue(queue)
+    finally:
+        assert app.stop()
+
+
+def test_cleanup_does_not_hold_state_lock_or_accept_new_queue(app):
+    from concurrent.futures import ThreadPoolExecutor
+    from gideon.core.request_queue import RequestQueue
+
+    candidate = RequestQueue()
+    late = Mock()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def cleanup():
+            with pytest.raises(RuntimeError):
+                pool.submit(app.own_queue, candidate).result(timeout=1)
+            with pytest.raises(RuntimeError):
+                pool.submit(app.register_cleanup, late).result(timeout=1)
+
+        app.start()
+        app.register_cleanup(cleanup)
+        assert app.stop()
+    app.start()
+    app.own_queue(candidate)
+    assert app.stop()
+    late.assert_not_called()

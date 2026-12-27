@@ -16,7 +16,7 @@ class Rejected(RuntimeError):
     """No work accepted. Codes are busy, overflow or closed."""
 
 
-def _wait_limit(timeout: float) -> None:
+def validate_wait_limit(timeout: float) -> None:
     if type(timeout) not in (int, float) or not 0 <= timeout <= 3600:
         raise ValueError("Expected a wait from 0 to 3600 seconds.")
 
@@ -33,7 +33,7 @@ class Ticket:
 
     def result(self, *, timeout: float = 0) -> tuple[str | None, Outcome]:
         """A wait timeout never resubmits or cancels the request."""
-        _wait_limit(timeout)
+        validate_wait_limit(timeout)
         if not self._ready.wait(timeout):
             raise TimeoutError("Request still pending.")
         assert self._result is not None
@@ -72,8 +72,20 @@ class RequestQueue:
         self._waiting: OrderedDict[str, _Job] = OrderedDict()
         self._running: dict[str, _Job] = {}
         self._closed = False
+        self._owned = False
         self._workers: list[Thread] = []
         self._count = workers
+
+    def claim_owner(self) -> None:
+        """Transfer lifecycle ownership once, without waiting under a host lock."""
+        if not self._condition.acquire(blocking=False):
+            raise RuntimeError("Queue is busy.")
+        try:
+            if self._closed or self._owned:
+                raise RuntimeError("Queue is closed or already owned.")
+            self._owned = True
+        finally:
+            self._condition.release()
 
     def submit(self, agent: Agent, text: str, *, timeout: float | None = None) -> Ticket:
         if not isinstance(agent, Agent) or type(text) is not str:
@@ -151,7 +163,7 @@ class RequestQueue:
 
     def stop(self, *, timeout: float = 0) -> bool:
         """Close admission, signal every active request and join within one budget."""
-        _wait_limit(timeout)
+        validate_wait_limit(timeout)
         end = monotonic() + timeout
         with self._condition:
             self._closed = True
