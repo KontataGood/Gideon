@@ -606,3 +606,74 @@ def test_async_inflight_deadline_does_not_retry(build, queues):
     assert ticket.result(timeout=2)[1].reason == "deadline"
     attempt.assert_awaited_once_with(client)
     client.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("mode, reason", [
+    ("text", "ok"), ("batch", "ok"), ("denied", "denied"),
+    ("cancel", "cancelled"), ("timeout", "provider_timeout"),
+    ("cancel_followup", "cancelled"),
+])
+def test_queued_ollama_rounds(mode, reason, build, queues, monkeypatch):
+    import asyncio
+    import httpx
+    from gideon.ai.ollama_client import OllamaClient
+
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    import ollama
+
+    requests, closed = [], []
+    entered = Event()
+    batch = [
+        {"function": {"name": "calculator", "arguments": {"expression": expr}}}
+        for expr in ("2+2", "3*3")
+    ]
+
+    async def respond(request):
+        requests.append(json.loads(request.content))
+        if mode == "cancel" or (mode == "cancel_followup" and len(requests) == 2):
+            entered.set()
+            await asyncio.Event().wait()
+        if mode == "timeout":
+            raise httpx.ReadTimeout("synthetic")
+        message = {"role": "assistant", "content": "done"}
+        if mode in ("batch", "cancel_followup") and len(requests) == 1:
+            message.update(content="", tool_calls=batch)
+        if mode == "denied":
+            message.update(content="", tool_calls=[{"function": {
+                "name": "open_application", "arguments": {"application": "Fake"},
+            }}])
+        return httpx.Response(200, json={"message": message})
+
+    class Local(httpx.MockTransport):
+        async def aclose(self):
+            closed.append(self)
+            await super().aclose()
+
+    monkeypatch.setattr(ollama, "Client", Mock(side_effect=AssertionError("sync fallback")))
+    sdk = ollama.AsyncClient
+    monkeypatch.setattr(ollama, "AsyncClient", lambda **kw: sdk(
+        transport=Local(respond), trust_env=False, **kw,
+    ))
+    client = OllamaClient("synthetic", "http://mock.invalid", queued=True)
+    host, platform = build(client.chat)
+    executor = Mock(return_value=["4", "9"])
+    if mode in ("batch", "cancel_followup"):
+        monkeypatch.setattr(host.agent._tool_executor, "execute_ai_batch", executor)
+    queue = queues(workers=1)
+    ticket = queue.submit(host.agent, "hold", timeout=5)
+    if mode in ("cancel", "cancel_followup"):
+        assert entered.wait(2)
+        assert queue.cancel(ticket.request_id)
+    reply, outcome = ticket.result(timeout=3)
+    assert outcome.reason == reason
+    assert reply == ("done" if reason == "ok" else None)
+    assert not platform.mock_calls
+    rounds = 2 if mode in ("batch", "cancel_followup") else 1
+    assert len(requests) == len(closed) == len(set(closed)) == rounds
+    assert all(body["model"] == "synthetic" and body["think"] for body in requests)
+    if rounds == 2:
+        executor.assert_called_once_with([
+            ("calculator", {"expression": "2+2"}), ("calculator", {"expression": "3*3"}),
+        ])
+        history = requests[1]["messages"]
+        assert [m["content"] for m in history if m["role"] == "tool"] == ["4", "9"]

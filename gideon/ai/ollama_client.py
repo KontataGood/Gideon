@@ -3,8 +3,8 @@ from typing import Any
 
 import httpx
 
+from gideon.ai.async_transport import run_queued_call
 from gideon.ai.transport import call_once
-
 from gideon.ai.client import AIClient
 from gideon.ai.tool_call import ToolCall, ToolCallBatch
 
@@ -19,16 +19,23 @@ class OllamaClient(AIClient):
         self,
         model: str,
         host: str = "http://localhost:11434",
+        *, queued: bool = False,
     ):
         if not isinstance(model, str) or not model.strip():
             raise ValueError("Ollama model name must be a non-empty string.")
         if not isinstance(host, str) or not host.strip():
             raise ValueError("Ollama host must be a non-empty string.")
 
-        client_class = Client
+        if type(queued) is not bool:
+            raise ValueError("Expected a boolean queued option.")
+        self._queued = queued
+        client_class = None if queued else Client
         if client_class is None:
             try:
-                from ollama import Client as client_class
+                if queued:
+                    from ollama import AsyncClient as client_class
+                else:
+                    from ollama import Client as client_class
             except ImportError as error:
                 raise RuntimeError(
                     "Ollama support is unavailable. Install dependencies with "
@@ -45,16 +52,25 @@ class OllamaClient(AIClient):
         tools: list[dict[str, Any]] | None = None,
         think: bool = False,
     ) -> str | ToolCallBatch:
-        def send(timeout):
-            # Ollama accepts a timeout on the client, not on chat().
-            with closing(self._client_class(
+        def factory(timeout):
+            return self._client_class(
                 host=self._host, timeout=timeout, follow_redirects=False,
-            )) as client:
-                return client.chat(
-                    model=self._model, messages=messages, tools=tools or [], think=think,
-                )
+            )
 
-        response = call_once(send, (httpx.TimeoutException,))
+        def send(client):
+            return client.chat(
+                model=self._model, messages=messages, tools=tools or [], think=think,
+            )
+
+        if self._queued:
+            response = run_queued_call(factory, send)
+        else:
+            def sync_send(timeout):
+                with closing(factory(timeout)) as client:
+                    return send(client)
+
+            response = call_once(sync_send, (httpx.TimeoutException,))
+
         message = response["message"]
         raw_calls = message.get("tool_calls") or []
 
