@@ -14,7 +14,7 @@ from gideon.ai.manager import AIManager
 from gideon.ai.context import ContextManager
 
 from gideon.core.agent import Agent
-from gideon.core.request_queue import RequestQueue
+from gideon.core.request_queue import RequestQueue, Ticket
 from gideon.core.request_router import RequestRouter
 
 from gideon.config.manager import ConfigManager
@@ -57,9 +57,13 @@ class Gideon:
         voice=None,
         config=None,
         *,
+        queued: bool = False,
         confirm_tool: ConfirmTool | None = None,
         permissions: LocalPermissions | None = None,
     ):
+        if type(queued) is not bool:
+            raise ValueError("Expected a boolean queued option.")
+        self._queued = queued
         self.memory = memory
         self.voice = voice
 
@@ -121,6 +125,7 @@ class Gideon:
             AIFactory.create_client(
                 provider=provider,
                 model=model,
+                queued=queued,
             )
         )
 
@@ -154,6 +159,17 @@ class Gideon:
         self._cleanup: list[Callable[[], None]] = []
         self._queue: RequestQueue | None = None
 
+    def submit(self, text: str, *, timeout: float | None = None) -> Ticket:
+        """Submit to the current lifecycle's queue only."""
+        queue = self._queue
+        if not self._running or queue is None:
+            raise RuntimeError("No active request queue.")
+        return queue.submit(self.agent, text, timeout=timeout)
+
+    def cancel(self, request_id: str) -> bool:
+        queue = self._queue
+        return queue is not None and queue.cancel(request_id)
+
     def own_queue(self, queue: RequestQueue) -> None:
         """The lifecycle owner transfers one exclusive queue per active cycle."""
         if not self._running or self._queue is not None:
@@ -178,6 +194,8 @@ class Gideon:
         if self._running:
             return
 
+        if self._queued:
+            self._queue = RequestQueue(workers=1, capacity=0)
         self._running = True
 
         try:
