@@ -114,3 +114,21 @@ def test_returns_empty_string_when_content_is_missing(client):
     )
 
     assert result == ""
+
+def test_queued_mode_requires_explicit_boolean():
+    with pytest.raises(ValueError, match="boolean"):
+        OllamaClient("synthetic", queued="false")
+
+
+def test_queued_mode_without_request_does_not_open_client(monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    import ollama
+
+    factory = Mock()
+    monkeypatch.setattr(ollama, "AsyncClient", factory)
+    client = OllamaClient("synthetic", queued=True)
+    with pytest.raises(RuntimeError, match="request"):
+        client.chat([])
+    factory.assert_not_called()
