@@ -854,3 +854,70 @@ def test_host_queue_is_explicit(build):
         host.stop()
     with pytest.raises(ValueError, match="boolean"):
         assistant.Gideon(config=FakeConfig(), queued="false")
+
+
+@pytest.mark.parametrize("slow", [False, True])
+def test_queued_start_rollback(monkeypatch, slow):
+    import asyncio
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    entered, release = Event(), Event()
+    tickets, events = [], []
+    failure = RuntimeError("startup failed")
+
+    async def send(**kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    async def close():
+        if slow:
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+        events.append("closed")
+
+    first = Mock(chat=AsyncMock(side_effect=send), close=AsyncMock(side_effect=close))
+    second = Mock(chat=AsyncMock(return_value={"message": {"content": "ok"}}), close=AsyncMock())
+    factory = Mock(side_effect=[first, second])
+    monkeypatch.setitem(sys.modules, "ollama", SimpleNamespace(AsyncClient=factory))
+    monkeypatch.setattr(assistant.PlatformFactory, "create", lambda: Mock(spec=FakePlatform))
+    monkeypatch.setattr(assistant, "load_system_prompt", lambda: "test")
+    host = assistant.Gideon(config=FakeConfig(), queued=True)
+
+    def submit(event):
+        host.register_cleanup(lambda: events.append("released"))
+        tickets.append(host.submit("hold", timeout=5))
+        assert entered.wait(2)
+
+    def fail(event):
+        raise failure
+
+    bus = host.event_bus
+    bus.subscribe(EventType.SYSTEM_STARTED, submit)
+    bus.subscribe(EventType.SYSTEM_STARTED, fail)
+    bus.subscribe(EventType.SYSTEM_STOPPED, lambda _: events.append("stopped"))
+    try:
+        with pytest.raises(RuntimeError) as caught:
+            host.start()
+        assert caught.value is failure
+        assert not host.running
+        if slow:
+            assert "stop" in failure.__notes__[0]
+            assert not events
+            with pytest.raises(RuntimeError, match="Shutdown"):
+                host.start()
+            release.set()
+            assert host.stop(timeout=2)
+        assert tickets[0].result()[1].reason == "cancelled"
+        assert events == ["closed", "stopped", "released"]
+        bus.unsubscribe(EventType.SYSTEM_STARTED, submit)
+        bus.unsubscribe(EventType.SYSTEM_STARTED, fail)
+        host.start()
+        assert host.submit("again").result(timeout=2)[0] == "ok"
+    finally:
+        release.set()
+        assert host.stop(timeout=2)
+    for sdk in (first, second):
+        sdk.chat.assert_awaited_once()
+        sdk.close.assert_awaited_once()
