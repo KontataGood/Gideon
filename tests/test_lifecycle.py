@@ -100,3 +100,62 @@ def test_failed_start_sends_cleanup_once(app):
     app.stop()
     assert events == [EventType.SYSTEM_STARTED, EventType.SYSTEM_STOPPED]
     assert not app.running
+
+
+def test_start_listener_cannot_reenter_lifecycle(app):
+    def listener(_):
+        with pytest.raises(RuntimeError):
+            app.start()
+        assert app.stop() is False
+        assert app.running
+
+    app.event_bus.subscribe(EventType.SYSTEM_STARTED, listener)
+    app.start()
+    assert app.stop()
+
+
+@pytest.mark.parametrize("starting", [True, False])
+def test_transition_has_one_owner(app, starting):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event as Signal
+    from gideon.core.request_queue import RequestQueue
+
+    entered, release = Signal(), Signal()
+    closed = Mock()
+    stopped = Mock()
+    app.event_bus.subscribe(EventType.SYSTEM_STOPPED, stopped)
+
+    def pause(*args, **kwargs):
+        entered.set()
+        assert release.wait(3)
+        return True
+
+    if starting:
+        app.event_bus.subscribe(EventType.SYSTEM_STARTED, pause)
+    else:
+        app.start()
+        queue = Mock(spec=RequestQueue)
+        queue.stop.side_effect = lambda **kw: pause() if queue.stop.call_count == 1 else True
+        app.own_queue(queue)
+        app.register_cleanup(closed)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        owner = pool.submit(app.start if starting else app.stop)
+        try:
+            assert entered.wait(2)
+            assert pool.submit(app.stop).result(timeout=1) is False
+            with pytest.raises(RuntimeError):
+                pool.submit(app.start).result(timeout=1)
+            stopped.assert_not_called()
+        finally:
+            release.set()
+        owner.result(timeout=2)
+    if starting:
+        assert app.stop()
+    else:
+        queue.stop.assert_called_once()
+        closed.assert_called_once()
+    stopped.assert_called_once()
+    assert not app.running
+    app.start()
+    assert app.stop()

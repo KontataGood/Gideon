@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from threading import Lock
 
 from gideon.core.diagnostics import Failure, lifecycle_failure
 from gideon.core.event import Event
@@ -153,6 +154,7 @@ class Gideon:
             timeouts=timeouts,
         )
 
+        self._transition = Lock()
         self._running = False
 
         self._stopping = False
@@ -189,6 +191,14 @@ class Gideon:
     def start(self):
         """Запускает ассистента."""
 
+        if not self._transition.acquire(blocking=False):
+            raise RuntimeError("Lifecycle transition in progress.")
+        try:
+            self._start()
+        finally:
+            self._transition.release()
+
+    def _start(self):
         if self._stopping:
             raise RuntimeError("Shutdown in progress.")
         if self._running:
@@ -203,7 +213,7 @@ class Gideon:
         except BaseException as startup_error:
             # A start listener may already have submitted work to the owned queue.
             try:
-                if not self.stop(timeout=1 if self._queued else 0):
+                if not self._stop(timeout=1 if self._queued else 0):
                     startup_error.add_note(
                         "Shutdown incomplete. Retry stop(timeout=...) before restarting."
                     )
@@ -215,7 +225,15 @@ class Gideon:
             print("Gideon started.")
 
     def stop(self, *, timeout: float = 0) -> bool:
-        """False means the owner must retry after synchronous work returns."""
+        """False means retry after the current transition or worker returns."""
+        if not self._transition.acquire(blocking=False):
+            return False
+        try:
+            return self._stop(timeout=timeout)
+        finally:
+            self._transition.release()
+
+    def _stop(self, *, timeout: float) -> bool:
         if not self._running and self._queue is None:
             return not self._stopping
 
