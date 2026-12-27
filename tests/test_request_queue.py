@@ -958,3 +958,107 @@ def test_client_close_cannot_reenter_host_shutdown(monkeypatch):
     assert observations == [False, "rejected"]
     assert ticket.result()[1].reason == "cancelled"
     client.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("phase", ["send", "close", "deadline"])
+def test_shutdown_bounds(build, queues, phase):
+    from time import monotonic
+    from unittest.mock import AsyncMock
+    from gideon.ai.async_transport import run_queued_call
+
+    entered, release = Event(), Event()
+    events = []
+
+    def hold():
+        entered.set()
+        assert release.wait(3), "safety limit reached"
+
+    async def send(_):
+        events.append("send")
+        if phase != "close":
+            hold()  # deliberately block only the worker's loop
+        return "discard"
+
+    async def close():
+        if phase == "close":
+            hold()
+        events.append("closed")
+
+    client = Mock(close=AsyncMock(side_effect=close))
+    host, platform = build(lambda **_: run_queued_call(lambda budget: client, send))
+    host.start()
+    host.own_queue(queues(workers=1))
+    host.register_cleanup(lambda: events.append("released"))
+    start = monotonic()
+    ticket = host.submit("hold", timeout=0.25 if phase == "deadline" else 5)
+    try:
+        assert entered.wait(2)
+        if phase == "deadline":
+            with pytest.raises(TimeoutError):
+                ticket.result(timeout=0.30)
+        else:
+            before = monotonic()
+            assert host.stop(timeout=0.05) is False
+            print(f"{phase} stop_ms={(monotonic()-before)*1000:.2f}")
+            with pytest.raises(RuntimeError):
+                host.start()
+        with pytest.raises(TimeoutError):
+            ticket.result()
+        assert events == ["send"]
+    finally:
+        unblock = monotonic()
+        release.set()
+        reply, outcome = ticket.result(timeout=2)
+        assert host.stop(timeout=2)
+    end = monotonic()
+    print(f"{phase} total_ms={(end-start)*1000:.2f} after_release_ms={(end-unblock)*1000:.2f}")
+    assert reply is None
+    assert outcome.reason == ("deadline" if phase == "deadline" else "cancelled")
+    assert events == ["send", "closed", "released"]
+    assert not platform.mock_calls
+
+
+def test_shutdown_bounds_host_cleanup(build, queues):
+    from time import monotonic
+
+    host, _ = build()
+    host.start()
+    host.own_queue(queues(workers=1))
+    completed = []
+
+    def cleanup():
+        Event().wait(0.10)  # bounded synthetic synchronous cleanup
+        completed.append(True)
+
+    host.register_cleanup(cleanup)
+    before = monotonic()
+    assert host.stop(timeout=0.01)
+    elapsed = monotonic() - before
+    print(f"cleanup stop_ms={elapsed*1000:.2f}")
+    assert elapsed >= 0.09
+    assert host.stop() and completed == [True]
+
+
+def test_shutdown_bounds_cooperative(build, queues):
+    import asyncio
+    from time import monotonic
+    from unittest.mock import AsyncMock
+    from gideon.ai.async_transport import run_queued_call
+
+    entered = Event()
+
+    async def send(_):
+        entered.set()
+        await asyncio.wait_for(asyncio.Event().wait(), 3)
+
+    client = Mock(close=AsyncMock())
+    host, _ = build(lambda **_: run_queued_call(lambda budget: client, send))
+    host.start()
+    host.own_queue(queues(workers=1))
+    ticket = host.submit("hold", timeout=5)
+    assert entered.wait(2)
+    before = monotonic()
+    assert host.stop(timeout=1)
+    print(f"cooperative stop_ms={(monotonic()-before)*1000:.2f}")
+    assert ticket.result()[1].reason == "cancelled"
+    client.close.assert_awaited_once()
