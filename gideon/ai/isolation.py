@@ -8,6 +8,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 
+from gideon.ai.transport import ProviderError, ProviderTimeout
+from gideon.core.request_control import checkpoint, current_request_id, transport_timeout
+
 _WORKER = Path(__file__).with_name("_synthetic_worker.py").resolve()
 
 
@@ -54,21 +57,32 @@ def supervise_synthetic(request_id: str, *, mode: str, timeout: float) -> Result
         raise ValueError("Invalid timeout.")
     uid = request_id.encode("ascii")
     frame = b"v1 " + mode.encode("ascii") + b" " + uid + b"\n"
-    deadline = monotonic() + timeout
+    active = current_request_id()
+    if active is not None and active != request_id:
+        raise ValueError("Request ID mismatch.")
+    deadline = monotonic() + transport_timeout(timeout)
     env = {"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}
+    checkpoint()
     child = subprocess.Popen(
         [sys.executable, "-I", "-S", str(_WORKER)], env=env, close_fds=True,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
     status = "deadline"
     try:
+        checkpoint()
         if monotonic() < deadline:
             with child.stdin:
                 child.stdin.write(frame)
-            if _wait(child, max(0, deadline - monotonic())):
-                reply = child.stdout.read(65)
-                if monotonic() < deadline:
-                    status = "ok" if child.returncode == 0 and _valid_reply(reply, uid) else "invalid"
+            while True:
+                checkpoint()
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    break
+                if _wait(child, min(remaining, 0.02)):
+                    reply = child.stdout.read(65)
+                    if monotonic() < deadline:
+                        status = "ok" if child.returncode == 0 and _valid_reply(reply, uid) else "invalid"
+                    break
     finally:
         try:
             child.stdin.close()
@@ -77,4 +91,18 @@ def supervise_synthetic(request_id: str, *, mode: str, timeout: float) -> Result
                 shutdown = _finish(child)
             finally:
                 child.stdout.close()
+    checkpoint()
     return Result(request_id, status, shutdown)
+
+
+def queued_synthetic(*, mode: str) -> str:
+    """Offline provider entry point. No prompt or tool data crosses the pipe."""
+    uid = current_request_id()
+    if uid is None:
+        raise RuntimeError("Active request required.")
+    result = supervise_synthetic(uid, mode=mode, timeout=3)
+    if result.status == "deadline":
+        raise ProviderTimeout("Synthetic provider timeout.")
+    if result.status != "ok":
+        raise ProviderError("Invalid synthetic response.")
+    return result.status

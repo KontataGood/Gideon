@@ -137,3 +137,9 @@ def bind_transport_task() -> Iterator[None]:
         raise RuntimeError("Expected a request and a dedicated task.")
     with active[0]._bind(task):
         yield
+
+
+def current_request_id() -> str | None:
+    """Expose correlation without sharing the cancellation authority."""
+    active = _current.get()
+    return active[0].request_id if active else None

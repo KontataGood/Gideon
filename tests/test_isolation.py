@@ -91,3 +91,143 @@ def test_error_after_spawn_still_reaps_child(monkeypatch):
             if child.poll() is None:
                 child.kill()
                 child.wait(timeout=5)
+
+
+@pytest.fixture
+def tracked(monkeypatch):
+    from threading import Event
+    from gideon.core.request_queue import RequestQueue
+
+    children, finished, ready = {}, [], [Event(), Event()]
+    original, finish = isolation._wait, isolation._finish
+    queues = []
+
+    def observe(child, seconds):
+        uid = isolation.current_request_id()
+        if uid not in children:
+            children[uid] = child
+            ready[len(children) - 1].set()
+        return original(child, seconds)
+
+    def reap(child):
+        finished.append(child)
+        return finish(child)
+
+    def make(**kwargs):
+        queue = RequestQueue(**kwargs)
+        queues.append(queue)
+        return queue
+
+    monkeypatch.setattr(isolation, "_wait", observe)
+    monkeypatch.setattr(isolation, "_finish", reap)
+    try:
+        yield make, children, ready
+    finally:
+        try:
+            for queue in queues:
+                assert queue.stop(timeout=5)
+            assert len(finished) == len(set(finished))
+            for child in finished:
+                assert child.poll() is not None and child.stdin.closed and child.stdout.closed
+        finally:
+            for child in set(finished).union(children.values()):
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
+
+
+def agent(mode="stall"):
+    from gideon.ai.context import ContextManager
+    from gideon.core.agent import Agent
+    from gideon.core.request_router import RequestType
+
+    ai, router = Mock(), Mock()
+    ai.chat.side_effect = lambda **_: isolation.queued_synthetic(mode=mode)
+    router.route.return_value.type = RequestType.AI
+    return Agent(ai, Mock(), Mock(), ContextManager("synthetic"), router)
+
+
+def test_cancel_one_then_shutdown_neighbor(tracked):
+    make, children, ready = tracked
+    queue = make(workers=2)
+    first = queue.submit(agent(), "local")
+    assert ready[0].wait(2)
+    other = queue.submit(agent(), "local")
+    assert ready[1].wait(2)
+    assert queue.cancel(first.request_id)
+    assert first.result(timeout=2)[1].reason == "cancelled"
+    assert children[first.request_id].poll() is not None
+    assert children[other.request_id].poll() is None
+    assert queue.stop(timeout=2)
+    assert other.result()[1].reason == "cancelled"
+    assert children[other.request_id].poll() is not None
+
+
+def test_waiting_cancel_and_expiry_never_spawn(tracked, monkeypatch):
+    launch = Mock(wraps=isolation.subprocess.Popen)
+    monkeypatch.setattr(isolation.subprocess, "Popen", launch)
+    make, children, ready = tracked
+    clock = Mock(return_value=0)
+    queue = make(workers=1, clock=clock)
+    active = queue.submit(agent(), "hold")
+    assert ready[0].wait(2)
+    waiting = queue.submit(agent(), "cancel")
+    expired = queue.submit(agent(), "expire", timeout=1)
+    assert queue.cancel(waiting.request_id)
+    clock.return_value = 1
+    assert queue.cancel(active.request_id)
+    assert waiting.result()[1].reason == "cancelled"
+    assert expired.result(timeout=2)[1].reason == "deadline"
+    assert list(children) == [active.request_id]
+    launch.assert_called_once()
+
+
+def test_cancel_while_spawning(tracked, monkeypatch):
+    from threading import Event
+
+    make, children, _ = tracked
+    queue = make(workers=1)
+    entered, release = Event(), Event()
+    original = isolation.subprocess.Popen
+    owned = []
+
+    def launch(*args, **kwargs):
+        child = original(*args, **kwargs)
+        owned.append(child)
+        entered.set()
+        release.wait(3)
+        return child
+
+    monkeypatch.setattr(isolation.subprocess, "Popen", launch)
+    ticket = queue.submit(agent(), "hold")
+    try:
+        assert entered.wait(2)
+        assert queue.cancel(ticket.request_id)
+    finally:
+        release.set()
+    assert ticket.result(timeout=2)[1].reason == "cancelled"
+    assert len(owned) == 1 and owned[0].poll() is not None
+    assert owned[0].returncode != 0
+
+
+def test_queued_echo_and_active_deadline(tracked):
+    make, children, ready = tracked
+    queue = make(workers=1)
+    assert queue.submit(agent("echo"), "local").result(timeout=4)[0] == "ok"
+    ticket = queue.submit(agent(), "hold", timeout=0.5)
+    assert ready[1].wait(2)
+    assert ticket.result(timeout=2)[1].reason == "deadline"
+    assert children[ticket.request_id].poll() is not None
+
+
+def test_foreign_id_rejected_before_launch(monkeypatch):
+    from gideon.core.request_control import RequestControl, request_scope
+
+    launch = Mock()
+    monkeypatch.setattr(isolation.subprocess, "Popen", launch)
+    with request_scope(RequestControl()):
+        with pytest.raises(ValueError, match="mismatch"):
+            isolation.supervise_synthetic(UID, mode="echo", timeout=1)
+    with pytest.raises(RuntimeError, match="Active request"):
+        isolation.queued_synthetic(mode="echo")
+    launch.assert_not_called()
