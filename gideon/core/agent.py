@@ -44,6 +44,7 @@ class Agent:
 
         self._lock = Lock()
         self._active: RequestControl | None = None
+        self._paused = False
 
     @property
     def conversation_key(self) -> int:
@@ -53,6 +54,22 @@ class Agent:
     def request_timeout(self) -> float | None:
         return self._timeouts.request_seconds
 
+    def _resume(self) -> None:
+        with self._lock:
+            self._paused = False
+
+    def _pause_for_stop(self) -> None:
+        """Close admission atomically with observing any direct caller."""
+        with self._lock:
+            self._paused = True
+            active = self._active
+        if active is not None:
+            active.cancel()
+
+    def _idle(self) -> bool:
+        with self._lock:
+            return self._active is None
+
     def cancel_current(self) -> None:
         with self._lock:
             if self._active is not None:
@@ -61,6 +78,8 @@ class Agent:
     def process(self, text: str, *, control: RequestControl | None = None) -> str:
         control = control if control is not None else RequestControl()
         with self._lock:
+            if self._paused:
+                raise RequestCancelled()
             if self._active is not None:
                 raise ConversationBusy("A request is already using this conversation.")
             self._active = control
