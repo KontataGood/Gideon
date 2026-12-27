@@ -613,13 +613,10 @@ def test_async_inflight_deadline_does_not_retry(build, queues):
     ("cancel", "cancelled"), ("timeout", "provider_timeout"),
     ("cancel_followup", "cancelled"),
 ])
-def test_queued_ollama_rounds(mode, reason, build, queues, monkeypatch):
+def test_queued_ollama_rounds(mode, reason, build, queues, monkeypatch, offline_ollama):
     import asyncio
     import httpx
     from gideon.ai.ollama_client import OllamaClient
-
-    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
-    import ollama
 
     requests, closed = [], []
     entered = Event()
@@ -649,11 +646,7 @@ def test_queued_ollama_rounds(mode, reason, build, queues, monkeypatch):
             closed.append(self)
             await super().aclose()
 
-    monkeypatch.setattr(ollama, "Client", Mock(side_effect=AssertionError("sync fallback")))
-    sdk = ollama.AsyncClient
-    monkeypatch.setattr(ollama, "AsyncClient", lambda **kw: sdk(
-        transport=Local(respond), trust_env=False, **kw,
-    ))
+    offline_ollama(lambda: Local(respond))
     client = OllamaClient("synthetic", "http://mock.invalid", queued=True)
     host, platform = build(client.chat)
     executor = Mock(return_value=["4", "9"])
@@ -1062,3 +1055,81 @@ def test_shutdown_bounds_cooperative(build, queues):
     print(f"cooperative stop_ms={(monotonic()-before)*1000:.2f}")
     assert ticket.result()[1].reason == "cancelled"
     client.close.assert_awaited_once()
+
+
+@pytest.fixture
+def offline_ollama(monkeypatch):
+    # The SDK constructs default clients during import, before injection.
+    for key in ("OLLAMA_API_KEY", "OLLAMA_HOST", "ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY"):
+        monkeypatch.delenv(key, raising=False)
+        monkeypatch.delenv(key.lower(), raising=False)
+    import ollama
+
+    def install(transport):
+        monkeypatch.setattr(ollama, "Client", Mock(side_effect=AssertionError("sync fallback")))
+        sdk = ollama.AsyncClient
+        monkeypatch.setattr(ollama, "AsyncClient", lambda **kw: sdk(
+            transport=transport(), trust_env=False, **kw,
+        ))
+        return sdk
+
+    return install
+
+
+def test_composed_ollama_sdk_shutdown(monkeypatch, offline_ollama):
+    import asyncio
+    import httpx
+
+    entered, closing, release = Event(), Event(), Event()
+    platform = Mock(spec=FakePlatform)
+    monkeypatch.setattr(assistant.PlatformFactory, "create", lambda: platform)
+    monkeypatch.setattr(assistant, "load_system_prompt", lambda: "Test")
+    attempts, closed, completed = [], [], []
+
+    async def respond(request):
+        attempts.append((request.method, request.url.path, json.loads(request.content)["model"]))
+        entered.set()
+        try:
+            async with asyncio.timeout(5):
+                await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # Return a valid late reply even though the caller cancelled.
+            completed.append("late")
+            return httpx.Response(200, json={"message": {"role": "assistant", "content": "late"}})
+
+    class Local(httpx.MockTransport):
+        async def aclose(self):
+            closing.set()
+            if not await asyncio.to_thread(release.wait, 5):
+                raise TimeoutError("test close gate")
+            await super().aclose()
+            completed.append("closed")
+
+    sdk = offline_ollama(lambda: Local(respond))
+    close = sdk.close
+
+    async def counted_close(client):
+        closed.append(client)
+        await close(client)
+
+    monkeypatch.setattr(sdk, "close", counted_close)
+    host = assistant.Gideon(config=FakeConfig(), queued=True)
+    host.start()
+    try:
+        ticket = host.submit("hold", timeout=10)
+        assert entered.wait(2)
+        assert host.stop(timeout=0) is False
+        assert closing.wait(2)
+        assert host.stop(timeout=0.05) is False
+        with pytest.raises(TimeoutError):
+            ticket.result()
+    finally:
+        release.set()
+        assert host.stop(timeout=2)
+    assert host.stop()
+    reply, outcome = ticket.result()
+    assert reply is None and outcome.reason == "cancelled"
+    assert "late" not in repr(host.context.get_messages())
+    assert attempts == [("POST", "/api/chat", "qwen3:4b")]
+    assert len(closed) == 1 and completed == ["late", "closed"]
+    assert not platform.mock_calls
