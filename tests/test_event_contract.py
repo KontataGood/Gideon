@@ -368,3 +368,17 @@ def test_global_subscription_added_during_targeted_delivery(scenario):
     bus.unsubscribe(start.type, install)
     bus.publish(start)
     assert calls == ([start] if isinstance(bus, EventBus) else [start, start])
+
+
+def test_local_ingress_with_pinned_event_types(backend, scenario):
+    from gideon.core.event_ingress import EventIngress, Source
+
+    source = Source()
+    ingress = EventIngress(source, backend[2], clock=lambda: 17, capacity=2, ttl_ns=5)
+    for event in scenario[1:]:
+        ticket = ingress.receive(source, event.type, getattr(event, "source", "ProcessWatcher"),
+                                 event.data)
+        snapshot = ingress.claim(ticket)
+        assert snapshot.kind == event.type.name
+        assert snapshot.process == event.data["process"]
+        assert snapshot.received_ns == 17
