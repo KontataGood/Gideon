@@ -542,3 +542,20 @@ def test_job_spawn_error_no_fallback(job_double):
     api.input.write.assert_not_called()
     api.close.assert_called_once_with("job")
     api.win.TerminateProcess.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
+@pytest.mark.parametrize("role, phase", [
+    ("observe", "armed"), ("observe", "running"),
+    pytest.param("nested", "armed", marks=pytest.mark.skipif(
+        sys.platform != "win32", reason="Windows Job limits")),
+])
+def test_owner_boundary(role, phase):
+    import os
+    from pathlib import Path
+    import subprocess
+
+    script = Path(__file__).with_name("_owner_crash.py").resolve()
+    env = {"SystemRoot": os.environ["SystemRoot"]} if sys.platform == "win32" else {}
+    subprocess.run([sys.executable, "-I", "-S", str(script), role, phase],
+                   env=env, stdin=subprocess.DEVNULL, check=True, timeout=20)
