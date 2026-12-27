@@ -800,19 +800,11 @@ def _sdk_marker_ready(stream):
     return bool(select.select([stream], [], [], 0)[0])
 
 
-@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
-@pytest.mark.parametrize("trigger", ["cancel", "deadline", "shutdown"])
-def test_isolated_sdk_stop_after_post(tracked, monkeypatch, trigger):
+def _watch_sdk_entry(monkeypatch):
     from threading import Event
 
-    make, children, _ = tracked
-    entered, expired = Event(), Event()
-    queue = make(workers=1, clock=lambda: 10 if expired.is_set() else 0)
-    instance = agent()
-    results = []
+    entered = Event()
     wait = isolation._wait
-    dispatch = Mock(wraps=isolation._supervise)
-    monkeypatch.setattr(isolation, "_supervise", dispatch)
 
     def watch(child, seconds):
         if not entered.is_set() and not child.stdout.closed and _sdk_marker_ready(child.stdout):
@@ -821,6 +813,22 @@ def test_isolated_sdk_stop_after_post(tracked, monkeypatch, trigger):
         return wait(child, seconds)
 
     monkeypatch.setattr(isolation, "_wait", watch)
+
+    return entered
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
+@pytest.mark.parametrize("trigger", ["cancel", "deadline", "shutdown"])
+def test_isolated_sdk_stop_after_post(tracked, monkeypatch, trigger):
+    from threading import Event
+
+    make, children, _ = tracked
+    entered, expired = _watch_sdk_entry(monkeypatch), Event()
+    queue = make(workers=1, clock=lambda: 10 if expired.is_set() else 0)
+    instance = agent()
+    results = []
+    dispatch = Mock(wraps=isolation._supervise)
+    monkeypatch.setattr(isolation, "_supervise", dispatch)
 
     def adapter(**_):
         result = isolation.queued_text(offline_sdk=True, hold_sdk=True)
@@ -871,3 +879,92 @@ def test_sdk_hold_requires_explicit_offline_mode(monkeypatch, options):
         with pytest.raises(ValueError):
             isolation.queued_text(**options)
     dispatch.assert_not_called()
+
+
+def _offline_host(monkeypatch, *, hold):
+    from gideon.ai import ollama_client
+    from gideon.core import assistant
+    from tests.test_assistant import FakeConfig, FakePlatform
+
+    results = []
+
+    def chat(**_):
+        result = isolation.queued_text(offline_sdk=True, hold_sdk=hold)
+        results.append(result)
+        return "verified" if result.status is isolation.TextStatus.SUCCESS else "late response"
+
+    constructor = Mock()
+    constructor.return_value.chat.side_effect = chat
+    monkeypatch.setattr(ollama_client, "OllamaClient", constructor)
+    monkeypatch.setattr(assistant.PlatformFactory, "create", FakePlatform)
+    monkeypatch.setattr(assistant, "load_system_prompt", lambda: "Test")
+    app = assistant.Gideon(config=FakeConfig(), queued=True)
+    constructor.assert_called_once_with(model="qwen3:4b", queued=True)
+    return app, constructor.return_value.chat, results
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
+@pytest.mark.parametrize("hold", [False, True])
+def test_isolated_host_shutdown(tracked, monkeypatch, hold):
+    _, children, _ = tracked
+    if hold:
+        entered = _watch_sdk_entry(monkeypatch)
+    app, chat, results = _offline_host(monkeypatch, hold=hold)
+    dispatch = Mock(wraps=isolation._supervise)
+    monkeypatch.setattr(isolation, "_supervise", dispatch)
+    exits = []
+    app.start()
+    try:
+        ticket = app.submit("fixture", timeout=8)
+        app.register_cleanup(lambda: exits.append(children[ticket.request_id].poll()))
+        if hold:
+            assert entered.wait(4)
+        else:
+            ticket.result(timeout=4)
+        assert app.stop(timeout=2)
+    finally:
+        assert app.stop(timeout=3)
+    reply, outcome = ticket.result()
+    child = children[ticket.request_id]
+    assert exits == [child.poll()] and exits[0] is not None
+    assert child.stdin.closed and child.stdout.closed
+    assert not isolation.cleanup_pending(ticket.request_id)
+    assert (reply, outcome.reason) == ((None, "cancelled") if hold else ("verified", "ok"))
+    assert "late response" not in repr(app.context.get_messages())
+    status = isolation.TextStatus.CANCELLED if hold else isolation.TextStatus.SUCCESS
+    execution = isolation.Execution.UNKNOWN if hold else isolation.Execution.CONFIRMED
+    assert results == [isolation.TextResult(status, execution)]
+    dispatch.assert_called_once()
+    chat.assert_called_once()
+
+
+def test_isolated_host_quarantine(job_double, monkeypatch):
+    api = job_double
+    api.input.write.side_effect = BrokenPipeError()
+    app, chat, results = _offline_host(monkeypatch, hold=True)
+    release = Mock()
+    app.start()
+    try:
+        app.register_cleanup(release)
+        ticket = app.submit("fixture", timeout=8)
+        reply, outcome = ticket.result(timeout=3)
+        assert reply is None and outcome.reason == "child_exit_unconfirmed"
+        assert app.stop(timeout=1) is False
+        assert isolation.cleanup_pending(ticket.request_id)
+        release.assert_not_called()
+        api.close.assert_not_called()
+        with pytest.raises(RuntimeError):
+            app.submit("late")
+        with pytest.raises(RuntimeError):
+            app.start()
+    finally:
+        api.win.WaitForSingleObject.return_value = 0
+        assert app.stop(timeout=2)
+    assert app.stop()
+    assert not isolation.cleanup_pending(ticket.request_id)
+    release.assert_called_once()
+    chat.assert_called_once()
+    api.spawn.assert_called_once()
+    api.input.write.assert_called_once()
+    assert api.close.call_count == 2
+    assert not results
