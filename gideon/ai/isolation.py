@@ -2,6 +2,7 @@
 
 import os
 import re
+import select
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -97,8 +98,37 @@ def _valid_reply(frame: bytes, uid: bytes) -> bool:
     return len(frame) <= 64 and frame == b"v1 ok " + uid + b"\n"
 
 
-def supervise_synthetic(request_id: str, *, mode: str, timeout: float) -> Result:
+def _admit_linux(child, deadline):
+    """Only the synchronous spawning thread conducts this handshake."""
+    for marker in (b"A", b"R"):
+        while True:
+            checkpoint()
+            left = deadline - monotonic()
+            if left <= 0:
+                return False
+            if select.select([child.stdout], [], [], min(left, 0.02))[0]:
+                break
+        checkpoint()
+        if monotonic() >= deadline:
+            return False
+        if child.stdout.read(1) != marker:
+            raise ProviderError("Synthetic protection unavailable.")
+        if marker == b"A":
+            checkpoint()
+            if monotonic() >= deadline:
+                return False
+            child.stdin.write(b"G")
+            child.stdin.flush()
+    return True
+
+
+def supervise_synthetic(request_id: str, *, mode: str, timeout: float,
+                        guarded: bool = False) -> Result:
     """Never accepts a command, path, PID, model input or provider credentials."""
+    if type(guarded) is not bool:
+        raise ValueError("Invalid protection option.")
+    if guarded and sys.platform != "linux":
+        raise ProviderError("Synthetic protection unavailable.")
     if type(request_id) is not str or not re.fullmatch("[0-9a-f]{32}", request_id):
         raise ValueError("Invalid request ID.")
     if type(mode) is not str or mode not in ("echo", "stall"):
@@ -110,13 +140,13 @@ def supervise_synthetic(request_id: str, *, mode: str, timeout: float) -> Result
             raise ProviderError("Synthetic provider quarantined or request active.")
         _active.add(request_id)
     try:
-        return _supervise(request_id, mode, timeout)
+        return _supervise(request_id, mode, timeout, guarded)
     finally:
         with _guard:
             _active.remove(request_id)
 
 
-def _supervise(request_id, mode, timeout):
+def _supervise(request_id, mode, timeout, guarded):
     uid = request_id.encode("ascii")
     frame = b"v1 " + mode.encode("ascii") + b" " + uid + b"\n"
     active = current_request_id()
@@ -125,14 +155,18 @@ def _supervise(request_id, mode, timeout):
     deadline = monotonic() + transport_timeout(timeout)
     env = {"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}
     checkpoint()
+    args = [str(_WORKER)]
+    if guarded:
+        args = [str(_WORKER.with_name("_linux_guard.py")), str(os.getpid()), "--supervised"]
     child = subprocess.Popen(
-        [sys.executable, "-I", "-S", str(_WORKER)], env=env, close_fds=True,
+        [sys.executable, "-I", "-S", *args], env=env, close_fds=True,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
     status = "deadline"
     try:
+        admitted = not guarded or _admit_linux(child, deadline)
         checkpoint()
-        if monotonic() < deadline:
+        if admitted and monotonic() < deadline:
             child.stdin.write(frame)
             if mode == "stall":
                 child.stdin.flush()  # EOF releases the worker on owner loss or cleanup.
@@ -166,12 +200,12 @@ def _supervise(request_id, mode, timeout):
     return Result(request_id, status, shutdown)
 
 
-def queued_synthetic(*, mode: str) -> str:
+def queued_synthetic(*, mode: str, guarded: bool = False) -> str:
     """Offline provider entry point. No prompt or tool data crosses the pipe."""
     uid = current_request_id()
     if uid is None:
         raise RuntimeError("Active request required.")
-    result = supervise_synthetic(uid, mode=mode, timeout=3)
+    result = supervise_synthetic(uid, mode=mode, timeout=3, guarded=guarded)
     if result.status == "deadline":
         raise ProviderTimeout("Synthetic provider timeout.")
     if result.status != "ok":
