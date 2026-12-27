@@ -72,6 +72,17 @@ class Gideon:
             "config/config.json"
         )
 
+        # Read the section too: ConfigManager.get treats explicit null as missing.
+        section = self.config.get("ai", {})
+        strict = self.config.get("ai.strict_shutdown", False)
+        if isinstance(section, dict) and "strict_shutdown" in section:
+            if section["strict_shutdown"] is not strict:
+                raise ValueError("Invalid or conflicting ai.strict_shutdown.")
+        if type(strict) is not bool:
+            raise ValueError("Expected a boolean ai.strict_shutdown.")
+        if strict and (not queued or ai is not None):
+            raise ValueError("Strict shutdown requires the queued factory client.")
+
         timeouts = Timeouts.from_config(self.config)
         provider = self.config.get("ai.provider", "ollama")
         model = self.config.get("ai.model", "qwen3:4b")
@@ -127,6 +138,7 @@ class Gideon:
                 provider=provider,
                 model=model,
                 queued=queued,
+                strict_shutdown=strict,
             )
         )
 

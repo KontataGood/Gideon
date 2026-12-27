@@ -140,3 +140,90 @@ def test_guarded_offline_double_is_reaped_before_release(compose, monkeypatch):
                 if child.poll() is None:
                     child.kill()
                     child.wait(timeout=2)
+
+
+@pytest.mark.parametrize("provider, queued, strict", [
+    ("ollama", True, True), ("openai", True, True), ("unknown", True, True),
+    ("synthetic", False, True), ("synthetic", True, False),
+    ("synthetic", True, 1), ("synthetic", True, "false"),
+])
+def test_strict_factory_rejects_unproven_transport(monkeypatch, provider, queued, strict):
+    sdk = Mock()
+    monkeypatch.setitem(sys.modules, "ollama", sdk)
+    with pytest.raises(ValueError):
+        assistant.AIFactory.create_client(provider, "echo", queued=queued, strict_shutdown=strict)
+    assert not sdk.mock_calls
+
+
+def test_strict_host_rejects_spoofed_capability(tmp_path, monkeypatch):
+    path = tmp_path / "policy.json"
+    path.write_text('{"ai":{"strict_shutdown":true,"provider":"synthetic","model":"echo"}}')
+    config = assistant.ConfigManager(path)
+    platform = Mock()
+    monkeypatch.setattr(assistant.PlatformFactory, "create", platform)
+    forged = Mock(guarded=True, strict_shutdown=True)
+    with pytest.raises(ValueError):
+        assistant.Gideon(ai=forged, config=config, queued=True)
+    for value in (None, 1, "true"):
+        config.set("ai.strict_shutdown", value)
+        with pytest.raises(ValueError):
+            assistant.Gideon(config=config, queued=True)
+    platform.assert_not_called()
+    assert not forged.mock_calls
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
+def test_strict_host_shutdown(tmp_path, monkeypatch):
+    from gideon.core.request_control import wait_for_cancellation
+
+    path = tmp_path / "policy.json"
+    path.write_text('{"ai":{"strict_shutdown":true,"provider":"synthetic","model":"echo"}}')
+    monkeypatch.setattr(assistant.PlatformFactory, "create", FakePlatform)
+    monkeypatch.setattr(assistant, "load_system_prompt", lambda: "offline")
+    entered = Event()
+
+    def hold(*, mode, guarded):
+        assert guarded is True and mode == "echo"
+        entered.set()
+        wait_for_cancellation(5)
+
+    send = Mock(side_effect=hold)
+    monkeypatch.setattr(isolation, "queued_synthetic", send)
+    host = assistant.Gideon(config=assistant.ConfigManager(path), queued=True)
+    host.start()
+    try:
+        assert host.agent.process_result("direct")[1].reason == "provider_failure"
+        send.assert_not_called()
+        ticket = host.submit("hold")
+        assert entered.wait(2)
+        assert host.stop(timeout=2)
+        assert ticket.result()[1].reason == "cancelled"
+        send.assert_called_once_with(mode="echo", guarded=True)
+    finally:
+        assert host.stop(timeout=2)
+
+
+def test_strict_factory_rejects_other_modes_and_platforms(monkeypatch):
+    create = assistant.AIFactory.create_client
+    with pytest.raises(ValueError):
+        create("synthetic", "stall", queued=True, strict_shutdown=True)
+    monkeypatch.setattr(sys, "platform", "unsupported")
+    with pytest.raises(ValueError):
+        create("synthetic", "echo", queued=True, strict_shutdown=True)
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
+def test_strict_guard_failure_has_no_fallback(monkeypatch):
+    send = Mock(side_effect=isolation.ProviderError("unavailable"))
+    monkeypatch.setattr(isolation, "queued_synthetic", send)
+    monkeypatch.setattr(assistant.PlatformFactory, "create", FakePlatform)
+    monkeypatch.setattr(assistant, "load_system_prompt", lambda: "offline")
+    config = {"ai.strict_shutdown": True, "ai.provider": "synthetic", "ai.model": "echo"}
+    host = assistant.Gideon(config=config, queued=True)
+    host.start()
+    try:
+        ticket = host.submit("offline")
+        assert ticket.result(timeout=2)[1].reason == "provider_failure"
+        send.assert_called_once_with(mode="echo", guarded=True)
+    finally:
+        assert host.stop(timeout=2)

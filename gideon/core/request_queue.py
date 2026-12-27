@@ -2,7 +2,7 @@
 
 from collections import OrderedDict
 from collections.abc import Callable
-from contextvars import Context
+from contextvars import Context, ContextVar
 from dataclasses import dataclass, field
 from threading import Condition, Event, Thread, current_thread
 from time import monotonic
@@ -10,7 +10,15 @@ from time import monotonic
 from gideon.ai.isolation import cleanup_pending, confirm_exit
 from gideon.core.agent import Agent
 from gideon.core.outcome import Outcome
-from gideon.core.request_control import RequestControl, RequestTimedOut
+from gideon.core.request_control import RequestControl, RequestTimedOut, current_request_id
+
+
+_queue_id = ContextVar("gideon_queue_id", default=None)
+
+
+def in_queue_request() -> bool:
+    uid = _queue_id.get()
+    return uid is not None and uid == current_request_id()
 
 
 class Rejected(RuntimeError):
@@ -149,7 +157,9 @@ class RequestQueue:
                 key, job = self._waiting.popitem(last=False)
                 self._running[key] = job
             try:
-                result = Context().run(
+                context = Context()
+                context.run(_queue_id.set, key)
+                result = context.run(
                     job.agent.process_result, job.text, control=job.control,
                 )
             except BaseException:
@@ -167,7 +177,7 @@ class RequestQueue:
                     self._condition.notify_all()
                 del self._running[key]
                 job.ticket._finish(result)
-            del job, result
+            del context, job, result
 
     def stop(self, *, timeout: float = 0) -> bool:
         """Close admission, signal every active request and join within one budget."""
