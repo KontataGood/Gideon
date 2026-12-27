@@ -891,6 +891,8 @@ def _offline_host(monkeypatch, *, hold):
     def chat(**_):
         result = isolation.queued_text(offline_sdk=True, hold_sdk=hold)
         results.append(result)
+        if result.status is isolation.TextStatus.ERROR:
+            raise isolation.ProviderError("Offline request failed.")
         return "verified" if result.status is isolation.TextStatus.SUCCESS else "late response"
 
     constructor = Mock()
@@ -968,3 +970,43 @@ def test_isolated_host_quarantine(job_double, monkeypatch):
     api.input.write.assert_called_once()
     assert api.close.call_count == 2
     assert not results
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
+def test_isolated_host_lost_reply(tracked, monkeypatch, caplog):
+
+    _, children, _ = tracked
+    encode, decode = isolation.text_frame, isolation.read_text
+    sent, dropped = [], []
+
+    def capture(kind, uid, call, sample):
+        frame = encode(kind, uid, call, sample)
+        sent.append((kind, uid, call, sample))
+        return frame
+
+    def lose_body(header, stream, kind):
+        # Observe the worker's receipt out of band. The supervisor sees EOF.
+        dropped.append(decode(header, stream, kind))
+        return decode(header, stream, kind)
+
+    monkeypatch.setattr(isolation, "text_frame", capture)
+    monkeypatch.setattr(isolation, "read_text", lose_body)
+    app, chat, results = _offline_host(monkeypatch, hold=False)
+    app.start()
+    try:
+        ticket = app.submit("PRIVATE_FIXTURE_ONLY", timeout=8)
+        reply, outcome = ticket.result(timeout=5)
+    finally:
+        assert app.stop(timeout=3)
+
+    chat.assert_called_once()
+    (kind, uid, call, sample), = sent
+    assert (kind, uid, sample) == (b"text", ticket.request_id.encode(), isolation.SAMPLES[0])
+    assert dropped == [(uid, call, isolation.SAMPLES[1])]
+    assert children[ticket.request_id].poll() == 0
+    assert not isolation.cleanup_pending(ticket.request_id)
+    assert results == [isolation.TextResult(isolation.TextStatus.ERROR, isolation.Execution.UNKNOWN)]
+    assert reply is None and outcome.reason == "provider_failure"
+    diagnostic = repr(results) + repr(outcome) + caplog.text
+    for marker in ("PRIVATE_FIXTURE_ONLY", "Traceback", "Hello, мир", "Я" * 128):
+        assert marker not in diagnostic
