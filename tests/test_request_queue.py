@@ -416,3 +416,62 @@ def test_cooperative_wait_stops_at_request_deadline():
         with pytest.raises(RequestTimedOut):
             wait_for_cancellation(5)
         control._wait.assert_called_once_with(1)
+
+
+@pytest.mark.parametrize("mode", ["cooperative", "blocked", "read_timeout"])
+def test_ollama_sdk_shutdown_boundary(mode, build, queues, monkeypatch):
+    import httpx
+    from gideon.ai import ollama_client
+    from gideon.core.request_control import wait_for_cancellation
+
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    import ollama
+
+    entered, release = Event(), Event()
+    events = []
+
+    def respond(request):
+        events.append(request.url.path)
+        entered.set()
+        if mode == "read_timeout":
+            raise httpx.ReadTimeout("synthetic", request=request)
+        if mode == "cooperative":
+            wait_for_cancellation(5)
+            events.append("expired")
+        elif not release.wait(5):
+            events.append("expired")
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": "late"}})
+
+    class Transport(httpx.MockTransport):
+        def close(self):
+            events.append("closed")
+            super().close()
+
+    monkeypatch.setattr(ollama_client, "Client", lambda **kwargs: ollama.Client(
+        transport=Transport(respond), trust_env=False, **kwargs,
+    ))
+    client = ollama_client.OllamaClient("fake", host="http://mock.invalid")
+    host, platform = build(client.chat)
+    queue = queues(workers=1)
+    host.start()
+    host.own_queue(queue)
+    host.register_cleanup(lambda: events.append("released"))
+    ticket = queue.submit(host.agent, "hold")
+    try:
+        assert entered.wait(2)
+        if mode == "blocked":
+            assert host.stop(timeout=0.05) is False
+            with pytest.raises(TimeoutError):
+                ticket.result()
+            assert events == ["/api/chat"]
+        elif mode == "read_timeout":
+            assert ticket.result(timeout=2)[1].reason == "provider_timeout"
+        else:
+            assert host.stop(timeout=2) is True
+    finally:
+        release.set()
+        assert host.stop(timeout=2) is True
+    if mode != "read_timeout":
+        assert ticket.result()[1].reason == "cancelled"
+    assert events == ["/api/chat", "closed", "released"]
+    assert not platform.mock_calls
