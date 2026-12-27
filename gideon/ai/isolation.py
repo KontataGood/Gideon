@@ -127,7 +127,7 @@ def supervise_synthetic(request_id: str, *, mode: str, timeout: float,
     """Never accepts a command, path, PID, model input or provider credentials."""
     if type(guarded) is not bool:
         raise ValueError("Invalid protection option.")
-    if guarded and sys.platform != "linux":
+    if guarded and sys.platform not in ("linux", "win32"):
         raise ProviderError("Synthetic protection unavailable.")
     if type(request_id) is not str or not re.fullmatch("[0-9a-f]{32}", request_id):
         raise ValueError("Invalid request ID.")
@@ -155,16 +155,26 @@ def _supervise(request_id, mode, timeout, guarded):
     deadline = monotonic() + transport_timeout(timeout)
     env = {"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}
     checkpoint()
-    args = [str(_WORKER)]
-    if guarded:
-        args = [str(_WORKER.with_name("_linux_guard.py")), str(os.getpid()), "--supervised"]
-    child = subprocess.Popen(
-        [sys.executable, "-I", "-S", *args], env=env, close_fds=True,
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    )
+    windows = guarded and sys.platform == "win32"
+    if windows:
+        from gideon.ai._windows_job import _JobChild
+        child = _JobChild()
+    else:
+        args = [str(_WORKER)]
+        if guarded:
+            args = [str(_WORKER.with_name("_linux_guard.py")), str(os.getpid()), "--supervised"]
+        child = subprocess.Popen(
+            [sys.executable, "-I", "-S", *args], env=env, close_fds=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
     status = "deadline"
     try:
-        admitted = not guarded or _admit_linux(child, deadline)
+        if windows:
+            if not child.start():
+                raise ProviderError("Synthetic Job membership unavailable.")
+            admitted = True
+        else:
+            admitted = not guarded or _admit_linux(child, deadline)
         checkpoint()
         if admitted and monotonic() < deadline:
             child.stdin.write(frame)
@@ -183,21 +193,27 @@ def _supervise(request_id, mode, timeout, guarded):
                         status = "ok" if child.returncode == 0 and _valid_reply(reply, uid) else "invalid"
                     break
     finally:
-        try:
-            if not child.stdin.closed:
-                child.stdin.close()
-        finally:
-            try:
-                child.stdout.close()
-            finally:
-                try:
-                    shutdown = _finish(child)
-                except (OSError, ChildExitUnconfirmed):
-                    with _guard:
-                        _pending[request_id] = _Retained(child)
-                    raise ChildExitUnconfirmed("Synthetic child exit unconfirmed.") from None
+        if not windows or child.attached:
+            shutdown = _cleanup(child, request_id)
     checkpoint()
     return Result(request_id, status, shutdown)
+
+
+def _cleanup(child, request_id):
+    try:
+        if not child.stdin.closed:
+            child.stdin.close()
+    finally:
+        try:
+            child.stdout.close()
+        finally:
+            try:
+                shutdown = _finish(child)
+            except (OSError, ChildExitUnconfirmed):
+                with _guard:
+                    _pending[request_id] = _Retained(child)
+                raise ChildExitUnconfirmed("Synthetic child exit unconfirmed.") from None
+    return shutdown
 
 
 def queued_synthetic(*, mode: str, guarded: bool = False) -> str:
