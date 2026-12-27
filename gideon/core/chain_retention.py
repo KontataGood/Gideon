@@ -63,6 +63,10 @@ class ChainWindow:
             del self._entries[key]
         return len(expired)
 
+    def retained_roots(self) -> frozenset[UUID]:
+        """IDs remaining after the last operation, for pruning companion state."""
+        return frozenset(self._entries)
+
     def _fresh(self, uid: UUID) -> None:
         if type(uid) is not UUID or uid.version != 4:
             raise Denied("id")
@@ -73,6 +77,14 @@ class ChainWindow:
         self.sweep()
         if not _tick(issued_ns) or not 0 <= self._last - issued_ns < self._ttl:
             raise Denied("stale")
+        return self._insert(uid, issued_ns)
+
+    def open_received(self, uid: UUID) -> tuple[Receipt, int]:
+        """Sample the host clock once for both admission and receive time."""
+        self.sweep()
+        return self._insert(uid, self._last), self._last
+
+    def _insert(self, uid: UUID, issued_ns: int) -> Receipt:
         self._fresh(uid)
         if len(self._entries) >= self._capacity:
             raise Denied("full")

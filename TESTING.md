@@ -94,3 +94,7 @@ AUTOM_TASK_ROOT=/path/to/autom-task python -B -m pytest -q tests/test_event_cont
 `python -m pytest -q tests/test_chain_retention.py` проверяет окно на искусственных
 монотонных часах без ожидания, наблюдателей и эффектов. Включены граница TTL,
 переполнение, повторная доставка, чужие квитанции, завершение и сбой часов.
+
+tests/test_event_ingress.py проверяет идентичность источника и квитанций, TTL,
+подмену метаданных и границу UTF-8. tests/test_event_contract.py использует
+тот же EventIngress с синтетическими событиями обеих сторон.
