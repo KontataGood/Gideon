@@ -16,6 +16,9 @@ def main():
         trailing = []
         reader = Thread(target=lambda: trailing.append(stream.read(1)), daemon=True)
         reader.start()
+        if sys.argv[1:] == ["--job-probe"]:
+            sys.stdout.buffer.write(b"R")
+            sys.stdout.buffer.flush()
         reader.join(4)  # backstop if another writer keeps the pipe open
         if reader.is_alive():
             return 4

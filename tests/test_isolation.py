@@ -337,3 +337,52 @@ def test_loss_of_only_writer(monkeypatch, extra, code):
             if child.poll() is None:
                 child.kill()
                 child.wait(timeout=5)
+
+
+@pytest.mark.parametrize("failure", ["configure", "spawn", "membership", "body", None])
+def test_job_ownership(failure):
+    from gideon.ai._windows_job import _guard
+    from contextlib import nullcontext
+
+    api = Mock()
+    job, child = object(), object()
+    api.create.return_value = job
+    api.member.return_value = failure != "membership"
+    events = []
+
+    def spawn(handle, owned):
+        assert handle is job
+        if failure == "spawn":
+            raise OSError("incompatible outer job")
+        owned.callback(events.append, "reaped")
+        return child
+
+    api.spawn.side_effect = spawn
+    if failure == "configure":
+        api.configure.side_effect = OSError("cannot set limits")
+    expected = pytest.raises((OSError, RuntimeError)) if failure else nullcontext()
+    with expected:
+        with _guard(api) as (process, release):
+            assert process is child
+            api.member.assert_called_once_with(child, job)
+            events.append("admitted")
+            if failure == "body":
+                raise RuntimeError("probe failure")
+            release()
+            release()
+    api.close.assert_called_once_with(job)
+    if failure == "configure":
+        api.spawn.assert_not_called()
+    assert events == ({"configure": [], "spawn": [], "membership": ["reaped"]}
+                      .get(failure, ["admitted", "reaped"]))
+
+
+def test_windows_job_native():
+    import sys
+    if sys.platform != "win32":
+        pytest.skip("Win32 API required")
+    from gideon.ai._windows_job import probe
+
+    assert probe(drop_job=False) == 3  # graceful IPC exit
+    # Writer remains open. No malformed frame, EOF, watchdog or fallback kill.
+    assert probe(drop_job=True) not in (2, 3, 4, 98)
