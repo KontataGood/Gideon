@@ -32,6 +32,8 @@ class ConfigManager:
 
         if not isinstance(data, dict):
             raise ValueError("Configuration root must be a JSON object.")
+        if "ai.strict_shutdown" in data:
+            raise ValueError("Place strict_shutdown inside the ai object.")
         self._data = data
 
     def get(self, key: str, default: Any = None) -> Any:

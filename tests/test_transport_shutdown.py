@@ -227,3 +227,14 @@ def test_strict_guard_failure_has_no_fallback(monkeypatch):
         send.assert_called_once_with(mode="echo", guarded=True)
     finally:
         assert host.stop(timeout=2)
+
+
+@pytest.mark.parametrize("source", [
+    '{"ai.strict_shutdown":true}',
+    '{"ai":{"strict_shutdown":false},"ai.strict_shutdown":true}',
+])
+def test_file_cannot_silently_ignore_literal_strict_key(tmp_path, source):
+    path = tmp_path / "policy.json"
+    path.write_text(source, encoding="utf-8")
+    with pytest.raises(ValueError, match="strict_shutdown"):
+        assistant.ConfigManager(path)
