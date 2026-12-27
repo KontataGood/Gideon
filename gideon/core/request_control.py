@@ -39,6 +39,9 @@ class RequestControl:
     def cancel(self) -> None:
         self._cancelled.set()
 
+    def _wait(self, seconds: float) -> None:
+        self._cancelled.wait(seconds)
+
     def remaining(self) -> float | None:
         if self._cancelled.is_set():
             raise RequestCancelled()
@@ -66,6 +69,19 @@ def transport_timeout(maximum: float) -> float:
     caller, configured, phase = active
     budgets = (maximum, phase, caller.remaining(), configured.remaining())
     return min(value for value in budgets if value is not None)
+
+
+def wait_for_cancellation(seconds: float) -> None:
+    """Cooperative adapter pause. Return on normal expiry, raise on request stop."""
+    if type(seconds) not in (float, int) or not 0 <= seconds <= 3600:
+        raise ValueError("Expected a wait from 0 to 3600 seconds.")
+    active = _current.get()
+    if active is None:
+        raise RuntimeError("Expected an active request.")
+    caller, configured, _ = active
+    budgets = (seconds, caller.remaining(), configured.remaining())
+    caller._wait(min(value for value in budgets if value is not None))
+    checkpoint()
 
 
 @contextmanager
