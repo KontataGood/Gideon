@@ -686,3 +686,82 @@ def test_text_response_mismatch_no_replay(monkeypatch, field, caplog):
     launch.assert_called_once()
     child.stdin.write.assert_called_once()
     assert "SECRET" not in repr(result) + caplog.text
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
+@pytest.mark.parametrize("failure", [False, True])
+def test_queued_text_result(tracked, failure, caplog):
+    make, _, _ = tracked
+    instance = agent()
+    results = []
+
+    def adapter(**_):
+        result = isolation.queued_text(simulate_error=failure)
+        results.append(result)
+        if result.status is not isolation.TextStatus.SUCCESS:
+            raise isolation.ProviderError("Synthetic failure.")
+        return "ok"
+
+    instance._ai.chat.side_effect = adapter
+    ticket = make(workers=1).submit(instance, "SECRET")
+    reply, outcome = ticket.result(timeout=4)
+    status = isolation.TextStatus.ERROR if failure else isolation.TextStatus.SUCCESS
+    assert results == [isolation.TextResult(status, isolation.Execution.CONFIRMED)]
+    assert reply == (None if failure else "ok")
+    assert outcome.reason == ("provider_failure" if failure else "ok")
+    assert not instance._tool_executor.mock_calls
+    assert all(value not in caplog.text for value in ("SECRET", "fixture-error", "Hello", "Traceback"))
+
+
+def test_text_result_refuses_invalid_state():
+    with pytest.raises(ValueError):
+        isolation.TextResult("ok", isolation.Execution.CONFIRMED)
+    with pytest.raises(ValueError):
+        isolation.TextResult(isolation.TextStatus.SUCCESS, isolation.Execution.UNKNOWN)
+    with pytest.raises(ValueError):
+        isolation.queued_text()
+
+
+@pytest.mark.parametrize("case", [
+    "status", "length", "utf8", "stale", "lost", "cancel", "deadline", "before",
+])
+def test_text_uncertain_delivery(monkeypatch, case, caplog):
+    from io import BytesIO
+    from gideon.core import request_control, request_queue
+
+    control = request_control.RequestControl()
+    child = Mock(returncode=0)
+    child.poll.return_value = 0
+    child.stdin.closed = False
+    child.stdin.write.side_effect = len
+    uid = control.request_id.encode()
+    frame = isolation.failure_frame(uid, b"0" * 16)
+    bad = {
+        "status": frame.replace(b"fail", b"stop"),
+        "length": frame + b"SECRET",
+        "stale": frame.replace(uid, b"a" * 32),
+        "utf8": b"v3 done " + uid + b" " + b"0" * 16 + b" 1\n\xff",
+    }
+    child.stdout = BytesIO(bad.get(case, frame))
+    launch = Mock(return_value=child)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(isolation, "token_hex", lambda _: "0" * 16)
+    monkeypatch.setattr(isolation, "_admit_linux", lambda *_: True)
+    monkeypatch.setattr(isolation.subprocess, "Popen", launch)
+    monkeypatch.setattr(request_queue, "in_queue_request", lambda: True)
+    if case == "lost":
+        child.wait.side_effect = BrokenPipeError("SECRET")
+    if case == "deadline":
+        child.wait.side_effect = request_control.RequestTimedOut()
+    if case == "cancel":
+        child.wait.side_effect = request_control.RequestCancelled()
+    with request_control.request_scope(control):
+        if case == "before":
+            control.cancel()
+        result = isolation.queued_text(simulate_error=case != "utf8")
+    expected = {"cancel": "cancelled", "before": "cancelled", "deadline": "deadline"}
+    assert result.status.value == expected.get(case, "error")
+    assert result.execution.value == ("not_sent" if case == "before" else "unknown")
+    assert launch.call_count == child.stdin.write.call_count == int(case != "before")
+    assert "SECRET" not in repr(result) + caplog.text
+    assert "Traceback" not in caplog.text

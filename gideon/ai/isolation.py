@@ -6,14 +6,19 @@ import select
 import subprocess
 import sys
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from secrets import token_hex
 from threading import Lock
 from time import monotonic
 
-from gideon.ai._synthetic_worker import FRAME_LIMIT, SAMPLES, read_text, text_frame
+from gideon.ai._synthetic_worker import (
+    ERROR_SAMPLE, FRAME_LIMIT, SAMPLES, failure_frame, read_text, text_frame,
+)
 from gideon.ai.transport import ProviderError, ProviderTimeout
-from gideon.core.request_control import checkpoint, current_request_id, transport_timeout
+from gideon.core.request_control import (
+    RequestCancelled, RequestTimedOut, checkpoint, current_request_id, transport_timeout,
+)
 
 _WORKER = Path(__file__).with_name("_synthetic_worker.py").resolve()
 
@@ -140,7 +145,62 @@ def probe_text(request_id: str, *, sample: int, timeout: float) -> Result:
     return _run(request_id, "text", timeout, True, SAMPLES[sample])
 
 
-def _run(request_id, mode, timeout, guarded, sample):
+class TextStatus(Enum):
+    SUCCESS = "success"
+    ERROR = "error"
+    CANCELLED = "cancelled"
+    DEADLINE = "deadline"
+
+
+class Execution(Enum):
+    NOT_SENT = "not_sent"
+    UNKNOWN = "unknown"
+    CONFIRMED = "confirmed"
+
+
+@dataclass(frozen=True, slots=True)
+class TextResult:
+    status: TextStatus
+    execution: Execution
+
+    def __post_init__(self):
+        if not isinstance(self.status, TextStatus) or not isinstance(self.execution, Execution):
+            raise ValueError("Invalid text outcome.")
+        if self.status is TextStatus.SUCCESS and self.execution is not Execution.CONFIRMED:
+            raise ValueError("Unconfirmed text success.")
+
+
+@dataclass
+class _Attempt:
+    execution: Execution = Execution.NOT_SENT
+
+
+def queued_text(*, simulate_error: bool = False) -> TextResult:
+    """Synthetic queue port. The worker cannot declare host cancellation or expiry."""
+    from gideon.core.request_queue import in_queue_request
+
+    uid = current_request_id()
+    if uid is None or not in_queue_request() or type(simulate_error) is not bool:
+        raise ValueError("Expected a queued synthetic scenario.")
+    attempt = _Attempt()
+    sample = ERROR_SAMPLE if simulate_error else SAMPLES[0]
+    try:
+        result = _run(uid, "text", 3, True, sample, attempt)
+    except ChildExitUnconfirmed:
+        raise  # retain the supervisor quarantine contract
+    except RequestCancelled:
+        status = TextStatus.CANCELLED
+    except RequestTimedOut:
+        status = TextStatus.DEADLINE
+    except (OSError, ProviderError):
+        status = TextStatus.ERROR
+    else:
+        status = {"ok": TextStatus.SUCCESS, "deadline": TextStatus.DEADLINE}.get(
+            result.status, TextStatus.ERROR)
+    return TextResult(status, attempt.execution)
+
+
+def _run(request_id, mode, timeout, guarded, sample, attempt=None):
     if type(guarded) is not bool:
         raise ValueError("Invalid protection option.")
     if guarded and sys.platform not in ("linux", "win32"):
@@ -154,13 +214,13 @@ def _run(request_id, mode, timeout, guarded, sample):
             raise ProviderError("Synthetic provider quarantined or request active.")
         _active.add(request_id)
     try:
-        return _supervise(request_id, mode, timeout, guarded, sample)
+        return _supervise(request_id, mode, timeout, guarded, sample, attempt)
     finally:
         with _guard:
             _active.remove(request_id)
 
 
-def _supervise(request_id, mode, timeout, guarded, sample):
+def _supervise(request_id, mode, timeout, guarded, sample, attempt):
     uid = request_id.encode("ascii")
     call = token_hex(8).encode("ascii")
     identity = b" ".join((mode.encode("ascii"), uid, call))
@@ -194,6 +254,8 @@ def _supervise(request_id, mode, timeout, guarded, sample):
             admitted = not guarded or _admit_linux(child, deadline)
         checkpoint()
         if admitted and monotonic() < deadline:
+            if attempt is not None:
+                attempt.execution = Execution.UNKNOWN
             if child.stdin.write(frame) != len(frame):
                 raise ProviderError("Incomplete synthetic dispatch.")
             if mode == "stall":
@@ -212,10 +274,19 @@ def _supervise(request_id, mode, timeout, guarded, sample):
                                  and child.stdout.read(1) == b"")
                     else:
                         header = child.stdout.readline(FRAME_LIMIT + 1)
-                        valid = (child.returncode == 0 and
-                                 read_text(header, child.stdout, b"done") == (uid, call, sample))
+                        if sample == ERROR_SAMPLE:
+                            valid = (child.returncode == 0 and header == failure_frame(uid, call)
+                                     and child.stdout.read(1) == b"")
+                        else:
+                            valid = (child.returncode == 0 and
+                                     read_text(header, child.stdout, b"done") == (uid, call, sample))
                     if monotonic() < deadline:
-                        status = "ok" if valid else "invalid"
+                        if valid and attempt is not None:
+                            attempt.execution = Execution.CONFIRMED
+                        if valid:
+                            status = "error" if sample == ERROR_SAMPLE else "ok"
+                        else:
+                            status = "invalid"
                     break
     except BrokenPipeError:
         raise ProviderError("Synthetic pipe closed.") from None
