@@ -2,6 +2,8 @@
 
 import os
 from collections import deque
+from dataclasses import FrozenInstanceError, dataclass
+from uuid import UUID, uuid4
 from enum import Enum
 from hashlib import sha256
 from pathlib import Path
@@ -211,3 +213,158 @@ def test_missing_process_is_not_validated_by_either_bus(scenario):
     bus.subscribe_all(lambda event: seen.append(event.data.copy()))
     bus.publish(start)
     assert seen == [{}]
+
+
+# Candidate v1, deliberately confined to the synthetic contract suite.
+@dataclass(frozen=True)
+class Snapshot:
+    event_id: UUID
+    root_id: UUID
+    cause_id: UUID | None
+    depth: int
+    kind: str
+    process: str
+    source: str = "autom-task.ProcessWatcher"
+
+
+class Chain:
+    def __init__(self, kinds):
+        self.kinds = kinds
+        self.pending = deque()
+        self.delivered = {}
+        self.seen = set()
+        self.closed = False
+
+    def accept(self, kind, source, data, *, trusted, parent=None):
+        if self.closed or trusted is not True or type(source) is not str or source != "ProcessWatcher":
+            return "denied"
+        if type(kind) is not self.kinds or kind.name not in ("PROCESS_STARTED", "PROCESS_STOPPED"):
+            return "kind"
+        if type(data) is not dict or data.keys() != {"process"}:
+            return "shape"
+        name = data["process"]
+        if (type(name) is not str or not name.strip() or not name.isprintable()
+                or len(name) > 255 or len(name.encode()) > 255):
+            return "name"
+        if parent is None:
+            if self.seen:
+                return "root"
+        elif type(parent) is not Snapshot or self.delivered.get(parent.event_id) is not parent:
+            return "cause"
+        depth = 0 if parent is None else parent.depth + 1
+        key = kind.name, name
+        if key in self.seen:
+            return "repeat"
+        if depth > 2:
+            return "depth"
+        if len(self.seen) >= 4:
+            return "budget"
+        if len(self.pending) >= 2:
+            return "full"
+        uid = uuid4()
+        item = Snapshot(uid, uid if parent is None else parent.root_id,
+                        None if parent is None else parent.event_id, depth, *key)
+        self.seen.add(key)
+        self.pending.append(item)
+        return item
+
+    def take(self):
+        item = self.pending.popleft()
+        self.delivered[item.event_id] = item
+        return item
+
+    def stop(self):
+        self.closed = True
+        self.pending.clear()
+        self.delivered.clear()
+        self.seen.clear()
+
+
+def offer(chain, event, parent=None):
+    return chain.accept(event.type, getattr(event, "source", "ProcessWatcher"),
+                        event.data, trusted=True, parent=parent)
+
+
+def test_candidate_ingress(backend, scenario):
+    _, start, stop = scenario
+    chain = Chain(backend[2])
+    for kind, source, data, trusted in [
+        (start.type, "ProcessWatcher", start.data, False),
+        (start.type, "unknown", start.data, True),
+        (start.type.value, "ProcessWatcher", start.data, True),
+        (stop.type, "ProcessWatcher", {}, True),
+        (stop.type, "ProcessWatcher", dict(stop.data, root_id="override"), True),
+    ]:
+        assert isinstance(chain.accept(kind, source, data, trusted=trusted), str)
+    for name in (None, [], " ", "x\n", "я" * 128):
+        assert chain.accept(start.type, "ProcessWatcher", {"process": name}, trusted=True) == "name"
+    assert not chain.pending
+    root = offer(chain, start)
+    start.data.clear()
+    assert chain.take() is root
+    assert root.event_id == root.root_id and root.cause_id is None
+    assert (root.source, root.kind, root.process) == (
+        "autom-task.ProcessWatcher", "PROCESS_STARTED", "Synthetic.exe",
+    )
+    with pytest.raises(FrozenInstanceError):
+        root.process = "changed"
+
+
+def test_candidate_interleaved_roots_and_delayed_cycle(backend, scenario):
+    _, start, stop = scenario
+    a, b = Chain(backend[2]), Chain(backend[2])
+    first, second = offer(a, start), offer(b, start)
+    assert first.root_id != second.root_id
+    assert offer(a, stop, first) == "cause"
+    assert a.take() is first and b.take() is second
+    assert offer(a, stop, second) == "cause"
+    assert offer(a, start) == "root"
+    child = offer(a, stop, first)
+    assert child.kind == "PROCESS_STOPPED"
+    assert child.root_id == child.cause_id == first.event_id != child.event_id
+    assert offer(a, stop, first) == "repeat"
+    assert a.take() is child
+    other = offer(b, stop, second)
+    assert offer(a, start, child) == "repeat"
+    a.stop()
+    assert offer(a, stop, first) == "denied"
+    assert b.take() is other and other.root_id == second.root_id
+
+
+def test_candidate_branch_budgets_and_stop(backend, scenario):
+    _, start, _ = scenario
+    chain = Chain(backend[2])
+    root = offer(chain, start)
+    assert chain.take() is root
+
+    def branch(name, parent=root):
+        start.data["process"] = name
+        return offer(chain, start, parent)
+
+    left, right = branch("L"), branch("R")
+    assert branch("C") == "full"
+    assert chain.take() is left
+    leaf = branch("C", left)
+    assert chain.take() is right and chain.take() is leaf
+    assert leaf.depth == 2 and leaf.cause_id == left.event_id
+    assert branch("D", leaf) == "depth"
+    assert branch("D", right) == "budget"
+    assert not chain.pending
+    fresh = Chain(backend[2])
+    offer(fresh, start)
+    fresh.stop()
+    assert not fresh.pending and offer(fresh, start) == "denied"
+
+
+def test_global_subscription_added_during_targeted_delivery(scenario):
+    bus, start, _ = scenario
+    calls = []
+
+    def install(event):
+        bus.subscribe_all(calls.append)
+
+    bus.subscribe(start.type, install)
+    bus.publish(start)
+    bus.unsubscribe(start.type, install)
+    bus.publish(start)
+    assert calls == ([start] if isinstance(bus, EventBus) else [start, start])
