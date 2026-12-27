@@ -151,7 +151,7 @@ def agent(mode="stall", *, guarded=False):
     return Agent(ai, Mock(), Mock(), ContextManager("synthetic"), router)
 
 
-@pytest.mark.parametrize("guarded", [False, True] if sys.platform == "linux" else [False])
+@pytest.mark.parametrize("guarded", [False, True] if sys.platform in ("linux", "win32") else [False])
 def test_cancel_one_then_shutdown_neighbor(tracked, guarded):
     make, children, ready = tracked
     queue = make(workers=2)
@@ -443,7 +443,7 @@ def test_guard_uses_original_deadline(monkeypatch):
     child.stdin.write.assert_not_called()
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux supervisor")
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native supervisor")
 def test_guarded_echo(tracked):
     result = isolation.supervise_synthetic(UID, mode="echo", timeout=3, guarded=True)
     assert result == isolation.Result(UID, "ok", "exited")
@@ -471,3 +471,74 @@ def test_guard_cancel_before_grant(monkeypatch):
     child.stdin.close.assert_called_once()
     child.stdout.close.assert_called_once()
     child.poll.assert_called_once()
+
+
+@pytest.fixture
+def job_double(monkeypatch):
+    from gideon.ai import _windows_job
+
+    api = Mock()
+    api.create.return_value = "job"
+    api.input.closed = False
+    api.member.return_value = True
+    api.win.WaitForSingleObject.return_value = 258
+    api.win.GetExitCodeProcess.return_value = 98
+
+    def spawn(job, rollback, *, supervisor):
+        assert job == "job"
+        supervisor._attach("process")
+
+    api.spawn.side_effect = spawn
+    monkeypatch.setattr(_windows_job, "_Windows", lambda: api)
+    monkeypatch.setattr(sys, "platform", "win32")
+    try:
+        yield api
+    finally:
+        api.win.WaitForSingleObject.return_value = 0
+        api.close.side_effect = None
+        assert isolation.confirm_exit(UID)
+
+
+@pytest.mark.parametrize("member", [True, False])
+def test_job_quarantine_preserves_both_handles(job_double, member, monkeypatch):
+    clock = iter([0, 0, 2])
+    monkeypatch.setattr(isolation, "monotonic", lambda: next(clock))
+    api = job_double
+    api.member.return_value = member
+    with pytest.raises(isolation.ChildExitUnconfirmed):
+        isolation.supervise_synthetic(UID, mode="stall", guarded=True, timeout=1)
+    assert api.input.write.call_count == int(member)
+    assert not isolation.confirm_exit(UID)
+    api.close.assert_not_called()
+    with pytest.raises(isolation.ProviderError):
+        isolation.supervise_synthetic(UID, mode="echo", guarded=True, timeout=1)
+    api.spawn.assert_called_once()
+    assert all(c.args[0] == "process" for c in api.win.TerminateProcess.call_args_list)
+    api.win.WaitForSingleObject.return_value = 0
+    assert isolation.confirm_exit(UID)
+    assert isolation.confirm_exit(UID)
+    assert [c.args for c in api.close.call_args_list] == [("process",), ("job",)]
+
+
+def test_job_membership_error_after_transfer(job_double):
+    api = job_double
+    api.member.side_effect = OSError("verification error")
+    api.win.WaitForSingleObject.return_value = 0
+    api.close.side_effect = [None, OSError("job close"), None]
+    with pytest.raises(isolation.ChildExitUnconfirmed):
+        isolation.supervise_synthetic(UID, mode="echo", guarded=True, timeout=1)
+    api.input.write.assert_not_called()
+    assert isolation.cleanup_pending(UID)
+    assert isolation.confirm_exit(UID)
+    api.win.WaitForSingleObject.assert_called_once_with("process", 0)
+    assert [c.args for c in api.close.call_args_list] == [("process",), ("job",), ("job",)]
+
+
+def test_job_spawn_error_no_fallback(job_double):
+    api = job_double
+    api.spawn.side_effect = OSError("outer job")
+    with pytest.raises(OSError, match="outer job"):
+        isolation.supervise_synthetic(UID, mode="echo", guarded=True, timeout=1)
+    api.input.write.assert_not_called()
+    api.close.assert_called_once_with("job")
+    api.win.TerminateProcess.assert_not_called()
