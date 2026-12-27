@@ -215,6 +215,7 @@ class Gideon:
             if self._queued:
                 self._queue = RequestQueue(workers=1, capacity=0)
                 self._queue.claim_owner()
+            self.agent._resume()
             self._running = True
 
         try:
@@ -247,15 +248,18 @@ class Gideon:
 
     def _stop(self, *, timeout: float) -> bool:
         with self._state:
-            if not self._running and self._queue is None:
-                return not self._stopping
+            if not self._running and not self._stopping and self._queue is None:
+                return True
             queue = self._queue
             if queue is not None:
                 validate_wait_limit(timeout)
             self._running = False
             self._stopping = True
 
+        self.agent._pause_for_stop()
         if queue is not None and not queue.stop(timeout=timeout):
+            return False
+        if not self.agent._idle():
             return False
         with self._state:
             self._queue = None
