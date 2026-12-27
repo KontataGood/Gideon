@@ -172,17 +172,19 @@ class TextResult:
 
 @dataclass
 class _Attempt:
+    offline_sdk: bool = False
     execution: Execution = Execution.NOT_SENT
 
 
-def queued_text(*, simulate_error: bool = False) -> TextResult:
+def queued_text(*, simulate_error: bool = False, offline_sdk: bool = False) -> TextResult:
     """Synthetic queue port. The worker cannot declare host cancellation or expiry."""
     from gideon.core.request_queue import in_queue_request
 
     uid = current_request_id()
-    if uid is None or not in_queue_request() or type(simulate_error) is not bool:
+    if (uid is None or not in_queue_request() or type(simulate_error) is not bool
+            or type(offline_sdk) is not bool):
         raise ValueError("Expected a queued synthetic scenario.")
-    attempt = _Attempt()
+    attempt = _Attempt(offline_sdk=offline_sdk)
     sample = ERROR_SAMPLE if simulate_error else SAMPLES[0]
     try:
         result = _run(uid, "text", 3, True, sample, attempt)
@@ -232,14 +234,17 @@ def _supervise(request_id, mode, timeout, guarded, sample, attempt):
     deadline = monotonic() + transport_timeout(timeout)
     env = {"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}
     checkpoint()
+    offline_sdk = attempt is not None and attempt.offline_sdk
     windows = guarded and sys.platform == "win32"
     if windows:
         from gideon.ai._windows_job import _JobChild
-        child = _JobChild()
+        child = _JobChild(offline_sdk=offline_sdk)
     else:
         args = [str(_WORKER)]
         if guarded:
             args = [str(_WORKER.with_name("_linux_guard.py")), str(os.getpid()), "--supervised"]
+            if offline_sdk:
+                args.append("--offline-sdk")
         child = subprocess.Popen(
             [sys.executable, "-I", "-S", *args], env=env, close_fds=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -278,8 +283,9 @@ def _supervise(request_id, mode, timeout, guarded, sample, attempt):
                             valid = (child.returncode == 0 and header == failure_frame(uid, call)
                                      and child.stdout.read(1) == b"")
                         else:
+                            expected = SAMPLES[1] if offline_sdk else sample
                             valid = (child.returncode == 0 and
-                                     read_text(header, child.stdout, b"done") == (uid, call, sample))
+                                     read_text(header, child.stdout, b"done") == (uid, call, expected))
                     if monotonic() < deadline:
                         if valid and attempt is not None:
                             attempt.execution = Execution.CONFIRMED

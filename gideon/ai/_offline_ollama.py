@@ -1,0 +1,82 @@
+"""Disposable -I -S test worker only. Fixed SDK, no network transport."""
+import json
+import os
+import sys
+from pathlib import Path
+
+
+def _audit(event, args):
+    if event.startswith("socket.") or event in ("subprocess.Popen", "os.system"):
+        raise PermissionError("Offline fixture")
+
+
+def _dependencies():
+    # Trust the CI interpreter installation, never process .pth or user sites.
+    exe = Path(sys.executable).absolute()
+    if sys.platform == "win32":
+        root = exe.parent.parent if exe.parent.name.lower() == "scripts" else exe.parent
+        packages = root / "Lib" / "site-packages"
+    else:
+        root = exe.parent.parent
+        packages = root / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+    if not packages.is_dir() or packages.resolve() != root.resolve() / packages.relative_to(root):
+        raise RuntimeError("Unavailable test dependencies")
+    sys.path.append(str(packages))
+
+
+def exercise(failure):
+    if not sys.flags.isolated or not sys.flags.no_site or type(failure) is not bool:
+        raise RuntimeError("Invalid fixture context")
+    if any(key.upper().endswith("_PROXY") or key.upper().startswith(("OLLAMA_", "PYTHON"))
+           for key in os.environ):
+        raise RuntimeError("Unexpected environment")
+    sys.addaudithook(_audit)
+    _dependencies()
+    import httpx
+
+    attempts, clients = [], []
+
+    def respond(request):
+        attempts.append(request.url)
+        if (len(attempts) != 1 or request.method != "POST"
+                or request.url != "http://mock.invalid:11434/api/chat"
+                or "authorization" in request.headers
+                or json.loads(request.content)["model"] != "fixture"):
+            raise RuntimeError("Unexpected SDK request")
+        if failure:
+            return httpx.Response(503, json={"error": "fixture unavailable"})
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": "offline"}})
+
+    # Ollama also constructs a module-level client during import.
+    def options(kwargs):
+        if any(k in kwargs for k in ("transport", "mounts", "proxy")):
+            raise RuntimeError("Transport override")
+        kwargs.update(transport=httpx.MockTransport(respond), trust_env=False, follow_redirects=False)
+        return kwargs
+
+    class Local(httpx.Client):
+        def __init__(self, **kwargs):
+            super().__init__(**options(kwargs))
+            clients.append(self)
+
+    class LocalAsync(httpx.AsyncClient):
+        def __init__(self, **kwargs):
+            super().__init__(**options(kwargs))
+
+    httpx.Client, httpx.AsyncClient = Local, LocalAsync
+    try:
+        import ollama
+
+        with ollama.Client(host="http://mock.invalid:11434", timeout=1) as client:
+            try:
+                response = client.chat(model="fixture", messages=[{"role": "user", "content": "ping"}])
+            except ollama.ResponseError as error:
+                valid = failure and error.status_code == 503
+            else:
+                valid = not failure and response.message.content == "offline"
+    finally:
+        for session in clients:
+            if not session.is_closed:
+                session.close()
+    if not valid or len(attempts) != 1:
+        raise RuntimeError("Unverified SDK response")

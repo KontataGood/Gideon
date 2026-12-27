@@ -33,7 +33,7 @@ def _receive():
 
 
 if __name__ == "__main__":
-    supervised = sys.argv[2:] == ["--supervised"]
+    supervised = sys.argv[2:] in (["--supervised"], ["--supervised", "--offline-sdk"])
     if sys.platform != "linux" or (len(sys.argv) != 2 and not supervised):
         sys.exit(2)
     expected = int(sys.argv[1])  # comparison only, never a signal target
@@ -49,6 +49,7 @@ if __name__ == "__main__":
         from pathlib import Path
 
         # Same process, same credentials, no exec or second child.
+        del sys.argv[1:3]
         runpy.run_path(str(Path(__file__).with_name("_synthetic_worker.py")), run_name="__main__")
         sys.exit(2)
     time.sleep(5)  # deliberately ignore IPC, finite independent backstop
