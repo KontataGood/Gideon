@@ -1,3 +1,4 @@
+import sys
 from time import monotonic
 from unittest.mock import Mock
 
@@ -139,23 +140,24 @@ def tracked(monkeypatch):
                     child.wait(timeout=5)
 
 
-def agent(mode="stall"):
+def agent(mode="stall", *, guarded=False):
     from gideon.ai.context import ContextManager
     from gideon.core.agent import Agent
     from gideon.core.request_router import RequestType
 
     ai, router = Mock(), Mock()
-    ai.chat.side_effect = lambda **_: isolation.queued_synthetic(mode=mode)
+    ai.chat.side_effect = lambda **_: isolation.queued_synthetic(mode=mode, guarded=guarded)
     router.route.return_value.type = RequestType.AI
     return Agent(ai, Mock(), Mock(), ContextManager("synthetic"), router)
 
 
-def test_cancel_one_then_shutdown_neighbor(tracked):
+@pytest.mark.parametrize("guarded", [False, True] if sys.platform == "linux" else [False])
+def test_cancel_one_then_shutdown_neighbor(tracked, guarded):
     make, children, ready = tracked
     queue = make(workers=2)
-    first = queue.submit(agent(), "local")
+    first = queue.submit(agent(guarded=guarded), "local")
     assert ready[0].wait(2)
-    other = queue.submit(agent(), "local")
+    other = queue.submit(agent(guarded=guarded), "local")
     assert ready[1].wait(2)
     assert queue.cancel(first.request_id)
     assert first.result(timeout=2)[1].reason == "cancelled"
@@ -386,3 +388,86 @@ def test_windows_job_native():
     assert probe(drop_job=False) == 3  # graceful IPC exit
     # Writer remains open. No malformed frame, EOF, watchdog or fallback kill.
     assert probe(drop_job=True) not in (2, 3, 4, 98)
+
+
+def test_guard_never_falls_back(monkeypatch):
+    launch = Mock()
+    monkeypatch.setattr(isolation.subprocess, "Popen", launch)
+    monkeypatch.setattr(sys, "platform", "unsupported")
+    for value in (None, 0, "false"):
+        with pytest.raises(ValueError):
+            isolation.supervise_synthetic(UID, mode="echo", timeout=1, guarded=value)
+    with pytest.raises(isolation.ProviderError):
+        isolation.supervise_synthetic(UID, mode="echo", timeout=1, guarded=True)
+    launch.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux supervisor")
+@pytest.mark.parametrize("reply, writes", [(b"", []), (b"X", []), (b"AX", [b"G"])])
+def test_guard_rejects_before_request(monkeypatch, reply, writes):
+    import io
+    import select
+
+    child = Mock()
+    child.stdout = io.BytesIO(reply)
+    child.stdin.closed = False
+    launch = Mock(return_value=child)
+    monkeypatch.setattr(isolation.subprocess, "Popen", launch)
+    monkeypatch.setattr(select, "select", lambda reads, *_: (reads, [], []))
+    with pytest.raises(isolation.ProviderError):
+        isolation.supervise_synthetic(UID, mode="echo", timeout=1, guarded=True)
+    assert [call.args[0] for call in child.stdin.write.call_args_list] == writes
+    launch.assert_called_once()
+    child.stdin.close.assert_called_once()
+    assert child.stdout.closed
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux supervisor")
+def test_guard_uses_original_deadline(monkeypatch):
+    import select
+
+    now = [0]
+    child = Mock()
+    child.stdin.closed = False
+
+    def expire(reads, _, __, timeout):
+        assert 0 < timeout <= 0.02
+        now[0] = 2
+        return reads, [], []
+
+    monkeypatch.setattr(isolation, "monotonic", lambda: now[0])
+    monkeypatch.setattr(isolation.subprocess, "Popen", Mock(return_value=child))
+    monkeypatch.setattr(select, "select", expire)
+    result = isolation.supervise_synthetic(UID, mode="echo", timeout=1, guarded=True)
+    assert result.status == "deadline"
+    child.stdin.write.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux supervisor")
+def test_guarded_echo(tracked):
+    result = isolation.supervise_synthetic(UID, mode="echo", timeout=3, guarded=True)
+    assert result == isolation.Result(UID, "ok", "exited")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux supervisor")
+def test_guard_cancel_before_grant(monkeypatch):
+    import select
+    from gideon.core.request_control import RequestCancelled
+
+    child = Mock()
+    child.stdin.closed = False
+    child.stdout.read.return_value = b"A"
+    monkeypatch.setattr(isolation.subprocess, "Popen", Mock(return_value=child))
+    monkeypatch.setattr(select, "select", lambda reads, *_: (reads, [], []))
+
+    def cancel_after_ready():
+        if child.stdout.read.called:
+            raise RequestCancelled()
+
+    monkeypatch.setattr(isolation, "checkpoint", cancel_after_ready)
+    with pytest.raises(RequestCancelled):
+        isolation.supervise_synthetic(UID, mode="stall", timeout=3, guarded=True)
+    child.stdin.write.assert_not_called()
+    child.stdin.close.assert_called_once()
+    child.stdout.close.assert_called_once()
+    child.poll.assert_called_once()
