@@ -677,3 +677,79 @@ def test_queued_ollama_rounds(mode, reason, build, queues, monkeypatch):
         ])
         history = requests[1]["messages"]
         assert [m["content"] for m in history if m["role"] == "tool"] == ["4", "9"]
+
+
+@pytest.mark.parametrize("mode, reason", [
+    ("text", "ok"), ("batch", "ok"), ("denied", "denied"),
+    ("cancel", "cancelled"), ("deadline", "deadline"),
+    ("timeout", "provider_timeout"), ("duplicate", "request_error"),
+])
+def test_queued_openai_responses(mode, reason, build, queues, monkeypatch):
+    import asyncio
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from gideon.ai.openai_client import OpenAIClient
+
+    class SDKTimeout(Exception):
+        pass
+
+    entered = Event()
+    requests, clients = [], []
+
+    async def create(**kwargs):
+        requests.append(kwargs)
+        entered.set()
+        if mode in ("cancel", "deadline"):
+            await asyncio.Event().wait()
+        if mode == "timeout":
+            raise SDKTimeout("synthetic")
+        output = []
+        if len(requests) == 1 and mode in ("batch", "duplicate"):
+            output = [SimpleNamespace(
+                type="function_call", name="calculator",
+                call_id="a" if mode == "duplicate" else uid,
+                arguments=json.dumps({"expression": expr}),
+            ) for uid, expr in (("a", "2+2"), ("b", "3*3"))]
+        if mode == "denied":
+            output = [SimpleNamespace(type="function_call", name="open_application",
+                                      call_id="a", arguments='{"application":"Fake"}')]
+        return SimpleNamespace(output=output, output_text="done")
+
+    def factory(*, api_key, max_retries, timeout):
+        assert api_key == "synthetic" and max_retries == 0 and 0 < timeout <= 5
+        client = SimpleNamespace(responses=SimpleNamespace(create=create), close=AsyncMock())
+        clients.append(client)
+        return client
+
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(
+        AsyncOpenAI=factory, APITimeoutError=SDKTimeout,
+    ))
+    client = OpenAIClient("synthetic", "fake", queued=True)
+    host, platform = build(client.chat)
+    executor = Mock(return_value=["4", "9"])
+    if mode in ("batch", "duplicate"):
+        monkeypatch.setattr(host.agent._tool_executor, "execute_ai_batch", executor)
+    queue = queues(workers=1)
+    ticket = queue.submit(host.agent, "hold", timeout=0.3 if mode == "deadline" else 5)
+    if mode == "cancel":
+        assert entered.wait(2)
+        assert queue.cancel(ticket.request_id)
+    reply, result = ticket.result(timeout=3)
+    assert result.reason == reason
+    assert reply == ("done" if reason == "ok" else None)
+    assert not platform.mock_calls
+    assert len(requests) == len(clients) == (2 if mode == "batch" else 1)
+    for sdk in clients:
+        sdk.close.assert_awaited_once()
+    assert any(t["name"] == "calculator" for t in requests[0]["tools"])
+    if mode == "batch":
+        executor.assert_called_once_with([
+            ("calculator", {"expression": "2+2"}), ("calculator", {"expression": "3*3"}),
+        ])
+        items = requests[1]["input"][-4:]
+        assert [item["type"] for item in items] == ["function_call"] * 2 + ["function_call_output"] * 2
+        assert [item["call_id"] for item in items] == ["a", "b", "a", "b"]
+        assert [item["output"] for item in items[2:]] == ["4", "9"]
+    else:
+        executor.assert_not_called()

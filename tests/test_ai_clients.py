@@ -69,3 +69,18 @@ def test_openai_client_returns_text_when_no_tool_calls():
 def test_openai_client_rejects_non_object_tool_arguments(arguments):
     with pytest.raises(ValueError, match="expected an object"):
         OpenAIClient._parse_arguments(arguments)
+
+
+def test_openai_rejects_incomplete_or_mismatched_history():
+    calls = {"role": "assistant", "tool_calls": [
+        {"id": "one", "function": {"name": "calculator", "arguments": {}}},
+    ]}
+    wrong = {"role": "tool", "tool_name": "other", "content": "fake"}
+    for messages in ([calls], [wrong], [calls, wrong], [calls, {"role": "user"}]):
+        with pytest.raises(ValueError):
+            OpenAIClient._inputs(messages)
+
+
+def test_openai_queued_option_requires_boolean():
+    with pytest.raises(ValueError, match="boolean"):
+        OpenAIClient("synthetic", "fake", queued="false")

@@ -33,7 +33,10 @@ class ContextManager:
             "role": "assistant",
             "content": "",
             "tool_calls": [
-                {"function": {"name": call.tool_name, "arguments": call.arguments}}
+                {
+                    "function": {"name": call.tool_name, "arguments": call.arguments},
+                    **({"id": call.call_id} if call.call_id is not None else {}),
+                }
                 for call in calls
             ],
         })
