@@ -11,7 +11,7 @@ from secrets import token_hex
 from threading import Lock
 from time import monotonic
 
-from gideon.ai._synthetic_worker import FRAME_LIMIT
+from gideon.ai._synthetic_worker import FRAME_LIMIT, SAMPLES, read_text, text_frame
 from gideon.ai.transport import ProviderError, ProviderTimeout
 from gideon.core.request_control import checkpoint, current_request_id, transport_timeout
 
@@ -128,14 +128,25 @@ def _admit_linux(child, deadline):
 def supervise_synthetic(request_id: str, *, mode: str, timeout: float,
                         guarded: bool = False) -> Result:
     """Never accepts a command, path, PID, model input or provider credentials."""
+    if type(mode) is not str or mode not in ("echo", "stall"):
+        raise ValueError("Unknown synthetic mode.")
+    return _run(request_id, mode, timeout, guarded, None)
+
+
+def probe_text(request_id: str, *, sample: int, timeout: float) -> Result:
+    """Exercise the guarded fixture by index. No caller-provided text accepted."""
+    if type(sample) is not int or not 0 <= sample < len(SAMPLES):
+        raise ValueError("Unknown synthetic sample.")
+    return _run(request_id, "text", timeout, True, SAMPLES[sample])
+
+
+def _run(request_id, mode, timeout, guarded, sample):
     if type(guarded) is not bool:
         raise ValueError("Invalid protection option.")
     if guarded and sys.platform not in ("linux", "win32"):
         raise ProviderError("Synthetic protection unavailable.")
     if type(request_id) is not str or not re.fullmatch("[0-9a-f]{32}", request_id):
         raise ValueError("Invalid request ID.")
-    if type(mode) is not str or mode not in ("echo", "stall"):
-        raise ValueError("Unknown synthetic mode.")
     if type(timeout) not in (int, float) or not 0 < timeout <= 3:
         raise ValueError("Invalid timeout.")
     with _guard:
@@ -143,16 +154,18 @@ def supervise_synthetic(request_id: str, *, mode: str, timeout: float,
             raise ProviderError("Synthetic provider quarantined or request active.")
         _active.add(request_id)
     try:
-        return _supervise(request_id, mode, timeout, guarded)
+        return _supervise(request_id, mode, timeout, guarded, sample)
     finally:
         with _guard:
             _active.remove(request_id)
 
 
-def _supervise(request_id, mode, timeout, guarded):
+def _supervise(request_id, mode, timeout, guarded, sample):
     uid = request_id.encode("ascii")
-    identity = b" ".join((mode.encode("ascii"), uid, token_hex(8).encode("ascii")))
-    frame = b"v2 " + identity + b"\n"
+    call = token_hex(8).encode("ascii")
+    identity = b" ".join((mode.encode("ascii"), uid, call))
+    frame = (b"v2 " + identity + b"\n" if sample is None
+             else text_frame(b"text", uid, call, sample))
     active = current_request_id()
     if active is not None and active != request_id:
         raise ValueError("Request ID mismatch.")
@@ -193,9 +206,14 @@ def _supervise(request_id, mode, timeout, guarded):
                 if remaining <= 0:
                     break
                 if _wait(child, min(remaining, 0.02)):
-                    reply = child.stdout.read(FRAME_LIMIT + 1)
-                    valid = (child.returncode == 0 and _valid_reply(reply, identity)
-                             and child.stdout.read(1) == b"")
+                    if sample is None:
+                        reply = child.stdout.read(FRAME_LIMIT + 1)
+                        valid = (child.returncode == 0 and _valid_reply(reply, identity)
+                                 and child.stdout.read(1) == b"")
+                    else:
+                        header = child.stdout.readline(FRAME_LIMIT + 1)
+                        valid = (child.returncode == 0 and
+                                 read_text(header, child.stdout, b"done") == (uid, call, sample))
                     if monotonic() < deadline:
                         status = "ok" if valid else "invalid"
                     break

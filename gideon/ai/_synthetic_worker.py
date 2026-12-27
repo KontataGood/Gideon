@@ -1,4 +1,4 @@
-"""Fixed offline fixture. One bounded ASCII request, one response, then exit."""
+"""Fixed offline fixture. One bounded request, one response, then exit."""
 
 import re
 import sys
@@ -6,6 +6,40 @@ from threading import Thread
 
 
 FRAME_LIMIT = 64
+TEXT_LIMIT = 256
+SAMPLES = ("Hello, мир 🌍\n", "Я" * 128)
+
+
+def text_frame(kind, uid, call, text):
+    if (kind not in (b"text", b"done") or type(text) is not str
+            or len(text) > TEXT_LIMIT or text not in SAMPLES
+            or not re.fullmatch(rb"[0-9a-f]{32}", uid)
+            or not re.fullmatch(rb"[0-9a-f]{16}", call)):
+        raise ValueError("Invalid synthetic frame.")
+    body = text.encode("utf-8")
+    if len(body) > TEXT_LIMIT:
+        raise ValueError("Invalid synthetic size.")
+    return b" ".join((b"v3", kind, uid, call, str(len(body)).encode("ascii"))) + b"\n" + body
+
+
+def read_text(header, stream, kind):
+    if type(header) is not bytes or len(header) > FRAME_LIMIT:
+        return None
+    match = re.fullmatch(
+        rb"v3 (text|done) ([0-9a-f]{32}) ([0-9a-f]{16}) ([1-9][0-9]{0,2})\n", header)
+    if not match or match[1] != kind:
+        return None
+    size = int(match[4])
+    if size > TEXT_LIMIT:
+        return None
+    body = stream.read(size)
+    if len(body) != size or stream.read(1) != b"":
+        return None
+    try:
+        text = body.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return None
+    return (match[2], match[3], text) if text in SAMPLES else None
 
 
 def parse_request(frame):
@@ -17,7 +51,14 @@ def parse_request(frame):
 
 def main():
     stream = sys.stdin.buffer.raw  # no buffered lock held at interpreter shutdown
-    request = parse_request(stream.readline(FRAME_LIMIT + 1))
+    header = stream.readline(FRAME_LIMIT + 1)
+    if header.startswith(b"v3 "):
+        data = read_text(header, stream, b"text")
+        if data is None:
+            return 2
+        sys.stdout.buffer.write(text_frame(b"done", *data))
+        return 0
+    request = parse_request(header)
     if request is None:
         return 2
     mode, uid, invocation = request
