@@ -921,3 +921,40 @@ def test_queued_start_rollback(monkeypatch, slow):
     for sdk in (first, second):
         sdk.chat.assert_awaited_once()
         sdk.close.assert_awaited_once()
+
+
+def test_client_close_cannot_reenter_host_shutdown(monkeypatch):
+    import asyncio
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    entered = Event()
+    observations = []
+
+    async def send(**kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    async def close():
+        observations.append(host.stop())
+        try:
+            host.start()
+        except RuntimeError:
+            observations.append("rejected")
+
+    client = Mock(chat=AsyncMock(side_effect=send), close=AsyncMock(side_effect=close))
+    monkeypatch.setitem(sys.modules, "ollama", SimpleNamespace(AsyncClient=Mock(return_value=client)))
+    monkeypatch.setattr(assistant.PlatformFactory, "create", FakePlatform)
+    monkeypatch.setattr(assistant, "load_system_prompt", lambda: "test")
+    host = assistant.Gideon(config=FakeConfig(), queued=True)
+    host.start()
+    try:
+        ticket = host.submit("hold", timeout=5)
+        assert entered.wait(2)
+        assert host.stop(timeout=2)
+    finally:
+        assert host.stop(timeout=2)
+    assert observations == [False, "rejected"]
+    assert ticket.result()[1].reason == "cancelled"
+    client.close.assert_awaited_once()
