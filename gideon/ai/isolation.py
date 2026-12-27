@@ -6,6 +6,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from time import monotonic
 
 from gideon.ai.transport import ProviderError, ProviderTimeout
@@ -29,18 +30,67 @@ def _wait(child, seconds):
         return False
 
 
+class ChildExitUnconfirmed(ProviderError):
+    """The supervisor still owns the original child."""
+
+
+_guard = Lock()
+_pending: dict[str, "_Retained"] = {}
+_active: set[str] = set()
+
+
+class _Retained:
+    def __init__(self, child):
+        self.child = child
+        self.lock = Lock()
+        self.attempts = 2
+
+
+def cleanup_pending(uid: str) -> bool:
+    with _guard:
+        return uid in _pending
+
+
+def confirm_exit(uid: str, budget: float = 0) -> bool:
+    """Only observe the retained handle. Never send another signal."""
+    with _guard:
+        entry = _pending.get(uid)
+    if entry is None:
+        return True
+    if not entry.lock.acquire(blocking=False):
+        return False
+    try:
+        if entry.child.poll() is None:
+            if not entry.attempts or budget <= 0:
+                return False
+            entry.attempts -= 1
+            if not _wait(entry.child, min(0.05, budget)):
+                return False
+        with _guard:
+            if _pending.get(uid) is entry:
+                del _pending[uid]
+            return uid not in _pending
+    except OSError:
+        return False
+    finally:
+        entry.lock.release()
+
+
 def _finish(child):
     if child.poll() is not None:
         return "exited"
     if _wait(child, 0.05):
         return "grace"
-    child.terminate()
-    if _wait(child, 0.2):
-        return "terminate"
-    child.kill()
-    if not _wait(child, 0.5):
-        raise RuntimeError("Synthetic child exit unconfirmed.")
-    return "kill"
+    for action, timeout in (("terminate", 0.2), ("kill", 0.5)):
+        try:
+            getattr(child, action)()
+        except OSError:
+            if child.poll() is not None:
+                return "exited"
+            continue
+        if _wait(child, timeout):
+            return action
+    raise ChildExitUnconfirmed("Synthetic child exit unconfirmed.")
 
 
 def _valid_reply(frame: bytes, uid: bytes) -> bool:
@@ -55,6 +105,18 @@ def supervise_synthetic(request_id: str, *, mode: str, timeout: float) -> Result
         raise ValueError("Unknown synthetic mode.")
     if type(timeout) not in (int, float) or not 0 < timeout <= 3:
         raise ValueError("Invalid timeout.")
+    with _guard:
+        if _pending or request_id in _active:
+            raise ProviderError("Synthetic provider quarantined or request active.")
+        _active.add(request_id)
+    try:
+        return _supervise(request_id, mode, timeout)
+    finally:
+        with _guard:
+            _active.remove(request_id)
+
+
+def _supervise(request_id, mode, timeout):
     uid = request_id.encode("ascii")
     frame = b"v1 " + mode.encode("ascii") + b" " + uid + b"\n"
     active = current_request_id()
@@ -71,8 +133,8 @@ def supervise_synthetic(request_id: str, *, mode: str, timeout: float) -> Result
     try:
         checkpoint()
         if monotonic() < deadline:
-            with child.stdin:
-                child.stdin.write(frame)
+            child.stdin.write(frame)
+            child.stdin.close()
             while True:
                 checkpoint()
                 remaining = deadline - monotonic()
@@ -85,12 +147,18 @@ def supervise_synthetic(request_id: str, *, mode: str, timeout: float) -> Result
                     break
     finally:
         try:
-            child.stdin.close()
+            if not child.stdin.closed:
+                child.stdin.close()
         finally:
             try:
-                shutdown = _finish(child)
-            finally:
                 child.stdout.close()
+            finally:
+                try:
+                    shutdown = _finish(child)
+                except (OSError, ChildExitUnconfirmed):
+                    with _guard:
+                        _pending[request_id] = _Retained(child)
+                    raise ChildExitUnconfirmed("Synthetic child exit unconfirmed.") from None
     checkpoint()
     return Result(request_id, status, shutdown)
 

@@ -10,7 +10,7 @@ from gideon.core.outcome import Outcome
 
 _logger = logging.getLogger("gideon.diagnostics")
 _REASONS = frozenset({
-    "ok", "cancelled", "deadline", "provider_timeout", "provider_failure",
+    "ok", "cancelled", "deadline", "provider_timeout", "provider_failure", "child_exit_unconfirmed",
     "denied", "limit", "tool_error", "request_error", "busy",
 })
 

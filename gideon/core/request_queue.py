@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from threading import Condition, Event, Thread, current_thread
 from time import monotonic
 
+from gideon.ai.isolation import cleanup_pending, confirm_exit
 from gideon.core.agent import Agent
 from gideon.core.outcome import Outcome
 from gideon.core.request_control import RequestControl, RequestTimedOut
@@ -73,6 +74,7 @@ class RequestQueue:
         self._running: dict[str, _Job] = {}
         self._closed = False
         self._owned = False
+        self._unconfirmed: set[str] = set()
         self._workers: list[Thread] = []
         self._count = workers
 
@@ -157,6 +159,12 @@ class RequestQueue:
                 self.stop(timeout=0)
                 result = (None, Outcome("uncertain", "worker_interrupted", 0, 1))
             with self._condition:
+                if cleanup_pending(key):
+                    self._unconfirmed.add(key)
+                    self._closed = True
+                    for pending in tuple(self._waiting):
+                        self.cancel(pending)
+                    self._condition.notify_all()
                 del self._running[key]
                 job.ticket._finish(result)
             del job, result
@@ -176,4 +184,13 @@ class RequestQueue:
             return False
         for worker in self._workers:
             worker.join(max(0, end - monotonic()))
-        return all(not worker.is_alive() for worker in self._workers)
+        if any(worker.is_alive() for worker in self._workers):
+            return False
+        with self._condition:
+            pending = tuple(self._unconfirmed)
+        for key in pending:
+            if confirm_exit(key, max(0, end - monotonic())):
+                with self._condition:
+                    self._unconfirmed.discard(key)
+        with self._condition:
+            return not self._unconfirmed
