@@ -783,3 +783,74 @@ def test_factory_queued_ollama_host_stop(build, queues, monkeypatch):
     sdk.chat.assert_awaited_once()
     sdk.close.assert_awaited_once()
     assert not platform.mock_calls
+
+
+def test_composed_ollama_cycle(monkeypatch):
+    import asyncio
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    entered, closing, release = Event(), Event(), Event()
+    platform = Mock(spec=FakePlatform)
+    monkeypatch.setattr(assistant.PlatformFactory, "create", lambda: platform)
+    monkeypatch.setattr(assistant, "load_system_prompt", lambda: "Test")
+
+    async def send(**kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    async def close():
+        closing.set()
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+
+    sdk = Mock(chat=AsyncMock(side_effect=send), close=AsyncMock(side_effect=close))
+    second = Mock(chat=AsyncMock(side_effect=send), close=AsyncMock(side_effect=close))
+    factory = Mock(side_effect=[sdk, second])
+    monkeypatch.setitem(sys.modules, "ollama", SimpleNamespace(AsyncClient=factory))
+    host = assistant.Gideon(config=FakeConfig(), queued=True)
+    with pytest.raises(RuntimeError):
+        host.submit("early")
+    host.start()
+    try:
+        ticket = host.submit("hold", timeout=5)
+        assert entered.wait(2)
+        assert host.stop(timeout=0) is False
+        assert closing.wait(2)
+        with pytest.raises(RuntimeError):
+            host.submit("late")
+        with pytest.raises(RuntimeError):
+            host.start()
+    finally:
+        release.set()
+        assert host.stop(timeout=2)
+    assert ticket.result()[1].reason == "cancelled"
+    sdk.close.assert_awaited_once()
+    host.start()
+    try:
+        assert not host.cancel(ticket.request_id)
+        entered.clear()
+        again = host.submit("again", timeout=5)
+        assert entered.wait(2)
+        assert host.cancel(again.request_id)
+        assert again.result(timeout=2)[1].reason == "cancelled"
+    finally:
+        assert host.stop(timeout=2)
+    assert factory.call_count == 2
+    for instance in (sdk, second):
+        instance.chat.assert_awaited_once()
+        instance.close.assert_awaited_once()
+    assert not platform.mock_calls
+
+
+def test_host_queue_is_explicit(build):
+    host, _ = build()
+    host.start()
+    try:
+        with pytest.raises(RuntimeError):
+            host.submit("unexpected")
+    finally:
+        host.stop()
+    with pytest.raises(ValueError, match="boolean"):
+        assistant.Gideon(config=FakeConfig(), queued="false")
