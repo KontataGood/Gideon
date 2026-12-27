@@ -231,3 +231,76 @@ def test_foreign_id_rejected_before_launch(monkeypatch):
     with pytest.raises(RuntimeError, match="Active request"):
         isolation.queued_synthetic(mode="echo")
     launch.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["terminate", "kill", "unconfirmed"])
+def test_quarantined_child_blocks_shutdown_and_replay(monkeypatch, failure):
+    from unittest.mock import MagicMock
+    from gideon.core.request_queue import RequestQueue, Rejected
+
+    child = MagicMock()
+    child.poll.return_value = None
+    child.wait.side_effect = isolation.subprocess.TimeoutExpired("fake", 0)
+    if failure != "unconfirmed":
+        getattr(child, failure).side_effect = PermissionError("synthetic")
+    launch = Mock(return_value=child)
+    monkeypatch.setattr(isolation.subprocess, "Popen", launch)
+    # Simulate an IPC failure so escalation starts immediately.
+    child.stdin.closed = False
+    child.stdin.write.side_effect = BrokenPipeError()
+    queue = RequestQueue(workers=1)
+    try:
+        ticket = queue.submit(agent(), "local")
+        reply, outcome = ticket.result(timeout=2)
+        assert reply is None and outcome.reason == "child_exit_unconfirmed"
+        assert outcome.status != "success"
+        with pytest.raises(Rejected):
+            queue.submit(agent(), "again")
+        with pytest.raises(isolation.ProviderError):
+            isolation.supervise_synthetic(ticket.request_id, mode="echo", timeout=1)
+        for _ in range(4):
+            assert queue.stop(timeout=0.1) is False
+        launch.assert_called_once()
+        child.stdin.write.assert_called_once()
+        child.terminate.assert_called_once()
+        child.kill.assert_called_once()
+        assert child.wait.call_count <= 5
+        child.stdout.close.assert_called_once()
+        child.stdin.close.assert_called_once()
+    finally:
+        child.poll.return_value = 0
+        assert queue.stop(timeout=2)
+    assert queue.stop()
+    child.poll.reset_mock()
+    assert queue.stop()
+    child.poll.assert_not_called()
+
+
+def test_late_confirmation_does_not_target_replacement(monkeypatch):
+    from unittest.mock import MagicMock
+
+    old, new = MagicMock(), MagicMock()
+    old.poll.return_value = None
+    old.stdin.write.side_effect = BrokenPipeError()
+    old.wait.side_effect = isolation.subprocess.TimeoutExpired("fake", 0)
+    new.poll.return_value = new.returncode = 0
+    new.stdout.read.return_value = b"v1 ok " + b"cd" * 16 + b"\n"
+    launch = Mock(side_effect=[old, new])
+    monkeypatch.setattr(isolation.subprocess, "Popen", launch)
+    try:
+        with pytest.raises(isolation.ChildExitUnconfirmed):
+            isolation.supervise_synthetic(UID, mode="stall", timeout=1)
+        old.poll.side_effect = PermissionError()
+        assert not isolation.confirm_exit(UID)
+        assert isolation.cleanup_pending(UID)
+        with pytest.raises(isolation.ProviderError):
+            isolation.supervise_synthetic("cd" * 16, mode="echo", timeout=1)
+    finally:
+        old.poll.side_effect = None
+        old.poll.return_value = 0
+        assert isolation.confirm_exit(UID)
+    assert isolation.supervise_synthetic("cd" * 16, mode="echo", timeout=1).status == "ok"
+    assert isolation.confirm_exit(UID)
+    new.terminate.assert_not_called()
+    new.kill.assert_not_called()
+    assert launch.call_count == 2

@@ -3,6 +3,7 @@ from copy import deepcopy
 from threading import Lock
 
 from gideon.config.timeouts import DEFAULT_TIMEOUTS, Timeouts
+from gideon.ai.isolation import ChildExitUnconfirmed
 from gideon.ai.context import ContextManager
 from gideon.ai.tool_call import ToolCall, ToolCallBatch
 from gideon.ai.transport import ProviderError, ProviderTimeout
@@ -86,6 +87,8 @@ class Agent:
                 reason = "deadline"
             except ProviderTimeout:
                 reason = "provider_timeout"
+            except ChildExitUnconfirmed:
+                reason = "child_exit_unconfirmed"
             except ProviderError:
                 reason = "provider_failure"
             except (ConversationBusy, EffectBusy):
