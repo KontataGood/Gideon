@@ -9,7 +9,7 @@ import httpx
 from gideon.ai.transport import ProviderError, ProviderTimeout
 from gideon.config.timeouts import DEFAULT_TIMEOUTS
 from gideon.core.request_control import (
-    RequestCancelled, RequestTimedOut, checkpoint, transport_timeout,
+    RequestCancelled, RequestTimedOut, bind_transport_task, checkpoint, transport_timeout,
 )
 
 
@@ -81,3 +81,28 @@ class AsyncTransport(Generic[C]):
         if failure is not None:
             raise failure
         return result
+
+
+def run_queued_call(factory: Callable[[float], C], send: Callable[[C], Awaitable[T]]) -> T:
+    """Opt-in synchronous bridge for a queue worker, with one loop per attempt."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        raise RuntimeError("A synchronous worker cannot nest an event loop.")
+
+    async def invoke() -> T:
+        with bind_transport_task():
+            return await AsyncTransport(factory).call(send)
+
+    checkpoint()
+    with asyncio.Runner() as owner:
+        try:
+            result = owner.run(invoke())
+        except asyncio.CancelledError:
+            # Never let task cancellation look like a worker interruption.
+            checkpoint()
+            raise RequestCancelled() from None
+    checkpoint()
+    return result

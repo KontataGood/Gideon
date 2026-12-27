@@ -1,10 +1,11 @@
 """Cooperative cancellation for synchronous request boundaries."""
 
+import asyncio
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from math import isfinite
-from threading import Event
+from threading import Event, Lock
 from time import monotonic
 from uuid import uuid4
 
@@ -30,6 +31,8 @@ class RequestControl:
         self._clock = clock
         self._deadline = None if timeout is None else clock() + timeout
         self._cancelled = Event()
+        self._binding = Lock()
+        self._transport_task: asyncio.Task | None = None
         self._request_id = uuid4().hex
 
     @property
@@ -37,7 +40,27 @@ class RequestControl:
         return self._request_id
 
     def cancel(self) -> None:
-        self._cancelled.set()
+        with self._binding:
+            if self._cancelled.is_set():
+                return
+            self._cancelled.set()
+            task = self._transport_task
+            if task is not None:
+                task.get_loop().call_soon_threadsafe(task.cancel)
+
+    @contextmanager
+    def _bind(self, task: asyncio.Task) -> Iterator[None]:
+        with self._binding:
+            if self._cancelled.is_set():
+                raise RequestCancelled()
+            if self._transport_task is not None:
+                raise RuntimeError("Request already owns a transport task.")
+            self._transport_task = task
+        try:
+            yield
+        finally:
+            with self._binding:
+                self._transport_task = None
 
     def _wait(self, seconds: float) -> None:
         self._cancelled.wait(seconds)
@@ -103,3 +126,14 @@ def checkpoint() -> None:
         caller, configured, _ = active
         caller.check()
         configured.check()
+
+
+@contextmanager
+def bind_transport_task() -> Iterator[None]:
+    """Bind only a dedicated, single-use transport task to this request."""
+    active = _current.get()
+    task = asyncio.current_task()
+    if active is None or task is None:
+        raise RuntimeError("Expected a request and a dedicated task.")
+    with active[0]._bind(task):
+        yield

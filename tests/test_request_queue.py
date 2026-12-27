@@ -475,3 +475,134 @@ def test_ollama_sdk_shutdown_boundary(mode, build, queues, monkeypatch):
         assert ticket.result()[1].reason == "cancelled"
     assert events == ["/api/chat", "closed", "released"]
     assert not platform.mock_calls
+
+
+def test_async_cancel_by_ticket_preserves_neighbor_and_worker(build, queues):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from gideon.ai.async_transport import run_queued_call
+
+    entered, neighbor = Event(), Event()
+    release = Event()
+    clients = [Mock(close=AsyncMock()) for _ in range(2)]
+    calls = []
+
+    async def send(client):
+        calls.append(client)
+        if client is clients[0]:
+            entered.set()
+            await asyncio.Event().wait()
+        neighbor.set()
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+        return "independent"
+
+    def provider(client):
+        return build(lambda **_: run_queued_call(lambda budget: client, send))[0]
+
+    queue = queues(workers=2)
+    first = queue.submit(provider(clients[0]).agent, "hold", timeout=5)
+    second = queue.submit(provider(clients[1]).agent, "other", timeout=5)
+    try:
+        assert entered.wait(2) and neighbor.wait(2)
+        assert not queue.cancel("missing")
+        assert queue.cancel(first.request_id)
+        assert first.result(timeout=2)[1].reason == "cancelled"
+        assert not queue.cancel(first.request_id)
+        clients[0].close.assert_awaited_once()
+        clients[1].close.assert_not_awaited()
+        with pytest.raises(TimeoutError):
+            second.result()
+    finally:
+        release.set()
+    assert second.result(timeout=2)[0] == "independent"
+    assert queue.submit(build(lambda **_: "alive")[0].agent, "hello").result(timeout=2)[0] == "alive"
+    assert queue.stop(timeout=2)
+    for client in clients:
+        assert calls.count(client) == 1
+        client.close.assert_awaited_once()
+
+
+def test_async_budget_after_queue_wait_and_stop(build, queues):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from gideon.ai.async_transport import run_queued_call
+
+    clock = Mock(return_value=0)
+    entered, release, sending = Event(), Event(), Event()
+    first, _ = build(blocked(entered, release))
+    client = Mock(close=AsyncMock())
+    factory = Mock(return_value=client)
+
+    async def send(_):
+        sending.set()
+        await asyncio.Event().wait()
+
+    second, _ = build(lambda **_: run_queued_call(factory, send))
+    queue = queues(workers=1, clock=clock)
+    queue.submit(first.agent, "hold")
+    try:
+        assert entered.wait(2)
+        ticket = queue.submit(second.agent, "queued", timeout=10)
+        clock.return_value = 6
+    finally:
+        release.set()
+    assert sending.wait(2)
+    assert queue.stop(timeout=2)
+    assert ticket.result()[1].reason == "cancelled"
+    factory.assert_called_once_with(4)
+    client.close.assert_awaited_once()
+
+
+def test_async_repeated_cancel_waits_for_single_close(build, queues):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from gideon.ai.async_transport import run_queued_call
+
+    sending, closing, release = Event(), Event(), Event()
+
+    async def close():
+        closing.set()
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+
+    async def send(_):
+        sending.set()
+        await asyncio.Event().wait()
+
+    client = Mock(close=AsyncMock(side_effect=close))
+    factory = Mock(return_value=client)
+    host, _ = build(lambda **_: run_queued_call(factory, send))
+    queue = queues(workers=1)
+    ticket = queue.submit(host.agent, "hold", timeout=5)
+    try:
+        assert sending.wait(2)
+        assert queue.cancel(ticket.request_id)
+        assert closing.wait(2)
+        assert queue.cancel(ticket.request_id)
+        assert queue.stop(timeout=0) is False
+        with pytest.raises(TimeoutError):
+            ticket.result()
+    finally:
+        release.set()
+    assert queue.stop(timeout=2)
+    assert ticket.result()[1].reason == "cancelled"
+    factory.assert_called_once()
+    client.close.assert_awaited_once()
+
+
+def test_async_inflight_deadline_does_not_retry(build, queues):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from gideon.ai.async_transport import run_queued_call
+
+    async def send(_):
+        await asyncio.Event().wait()
+
+    client = Mock(close=AsyncMock())
+    attempt = AsyncMock(side_effect=send)
+    host, _ = build(lambda **_: run_queued_call(lambda budget: client, attempt))
+    ticket = queues(workers=1).submit(host.agent, "hold", timeout=0.25)
+    assert ticket.result(timeout=2)[1].reason == "deadline"
+    attempt.assert_awaited_once_with(client)
+    client.close.assert_awaited_once()
