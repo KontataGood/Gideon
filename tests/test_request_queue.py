@@ -351,3 +351,68 @@ def test_queue_ownership_is_explicit_per_cycle(build, queues):
     host.start()
     host.own_queue(queues(workers=1))
     assert host.stop() is True
+
+
+def test_host_stop_wakes_cooperative_transport_once(build, queues):
+    from gideon.ai.transport import call_once
+    from gideon.core.request_control import wait_for_cancellation
+
+    entered = Event()
+    events = []
+
+    def send(budget):
+        events.append("send")
+        entered.set()
+        wait_for_cancellation(min(5, budget))
+        events.append("expired")
+        return "late"
+
+    host, platform = build(lambda **kwargs: call_once(send, ()))
+    waiting, other = build(confirm=lambda *_: True)
+    queue = queues(workers=1, capacity=1)
+    host.event_bus.subscribe_all(lambda event: events.append(event.type))
+    host.start()
+    host.own_queue(queue)
+    host.register_cleanup(lambda: events.append("released"))
+    active = queue.submit(host.agent, "hold")
+    assert entered.wait(2)
+    pending = queue.submit(waiting.agent, "open application Demo")
+    assert host.stop(timeout=2) is True
+    assert active.result()[1].reason == pending.result()[1].reason == "cancelled"
+    assert host.stop() is True
+    assert events == [EventType.SYSTEM_STARTED, "send", EventType.SYSTEM_STOPPED, "released"]
+    host.ai.chat.assert_called_once()
+    waiting.ai.chat.assert_not_called()
+    assert not platform.mock_calls and not other.mock_calls
+
+
+def test_cooperative_wait_requires_scope_and_respects_cancellation():
+    from gideon.core.request_control import (
+        RequestCancelled, RequestControl, request_scope, wait_for_cancellation,
+    )
+
+    with pytest.raises(RuntimeError):
+        wait_for_cancellation(0)
+    control = RequestControl()
+    with request_scope(control):
+        wait_for_cancellation(0)
+        for invalid in (True, -1, float("inf"), float("nan"), None):
+            with pytest.raises(ValueError):
+                wait_for_cancellation(invalid)
+        control.cancel()
+        with pytest.raises(RequestCancelled):
+            wait_for_cancellation(1)
+
+
+def test_cooperative_wait_stops_at_request_deadline():
+    from gideon.core.request_control import (
+        RequestControl, RequestTimedOut, request_scope, wait_for_cancellation,
+    )
+
+    clock = Mock(return_value=0)
+    control = RequestControl(timeout=1, clock=clock)
+    with request_scope(control):
+        control._wait = Mock(side_effect=lambda _: setattr(clock, "return_value", 1))
+        with pytest.raises(RequestTimedOut):
+            wait_for_cancellation(5)
+        control._wait.assert_called_once_with(1)
