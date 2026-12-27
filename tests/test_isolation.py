@@ -789,3 +789,85 @@ def test_sdk_switch_cannot_be_a_module_or_path(monkeypatch):
             with pytest.raises(ValueError):
                 isolation.queued_text(offline_sdk=value)
     launch.assert_not_called()
+
+
+def _sdk_marker_ready(stream):
+    if sys.platform == "win32":
+        import _winapi
+        import msvcrt
+        return _winapi.PeekNamedPipe(msvcrt.get_osfhandle(stream.fileno()), 0)[0] > 0
+    import select
+    return bool(select.select([stream], [], [], 0)[0])
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
+@pytest.mark.parametrize("trigger", ["cancel", "deadline", "shutdown"])
+def test_isolated_sdk_stop_after_post(tracked, monkeypatch, trigger):
+    from threading import Event
+
+    make, children, _ = tracked
+    entered, expired = Event(), Event()
+    queue = make(workers=1, clock=lambda: 10 if expired.is_set() else 0)
+    instance = agent()
+    results = []
+    wait = isolation._wait
+    dispatch = Mock(wraps=isolation._supervise)
+    monkeypatch.setattr(isolation, "_supervise", dispatch)
+
+    def watch(child, seconds):
+        if not entered.is_set() and not child.stdout.closed and _sdk_marker_ready(child.stdout):
+            assert child.stdout.read(1) == b"H"
+            entered.set()
+        return wait(child, seconds)
+
+    monkeypatch.setattr(isolation, "_wait", watch)
+
+    def adapter(**_):
+        result = isolation.queued_text(offline_sdk=True, hold_sdk=True)
+        results.append(result)
+        return "late response"  # Agent must discard this after cancellation or expiry.
+
+    instance._ai.chat.side_effect = adapter
+    ticket = queue.submit(instance, "fixture", timeout=8)
+    assert entered.wait(3), "SDK never entered the mock POST"
+    assert not queue.cancel(("1" if ticket.request_id[0] == "0" else "0") + ticket.request_id[1:])
+    with pytest.raises(TimeoutError):
+        ticket.result()
+
+    if trigger == "cancel":
+        assert queue.cancel(ticket.request_id)
+    elif trigger == "deadline":
+        expired.set()
+    else:
+        assert queue.stop(timeout=2)
+
+    reply, outcome = ticket.result(timeout=2)
+    child = children[ticket.request_id]
+    assert child.poll() in ((98,) if sys.platform == "win32" else (-15, -9))
+    assert child.stdin.closed and child.stdout.closed
+    assert not isolation.cleanup_pending(ticket.request_id)
+    assert queue.stop(timeout=2)
+    reason = "deadline" if trigger == "deadline" else "cancelled"
+    assert reply is None and outcome.reason == reason
+    assert "late response" not in repr(instance._context.get_messages())
+    assert results == [isolation.TextResult(isolation.TextStatus(reason), isolation.Execution.UNKNOWN)]
+    dispatch.assert_called_once()
+    instance._ai.chat.assert_called_once()
+    assert not instance._tool_executor.mock_calls
+
+
+@pytest.mark.parametrize("options", [
+    {"hold_sdk": True},
+    {"hold_sdk": True, "offline_sdk": True, "simulate_error": True},
+    {"hold_sdk": "true", "offline_sdk": True},
+])
+def test_sdk_hold_requires_explicit_offline_mode(monkeypatch, options):
+    from gideon.core import request_control, request_queue
+
+    dispatch = Mock()
+    monkeypatch.setattr(isolation, "_run", dispatch)
+    monkeypatch.setattr(request_queue, "in_queue_request", lambda: True)
+    with request_control.request_scope(request_control.RequestControl()):
+        with pytest.raises(ValueError):
+            isolation.queued_text(**options)
+    dispatch.assert_not_called()

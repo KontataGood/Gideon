@@ -24,7 +24,7 @@ def _dependencies():
     sys.path.append(str(packages))
 
 
-def exercise(failure):
+def exercise(failure, *, hold=False):
     if not sys.flags.isolated or not sys.flags.no_site or type(failure) is not bool:
         raise RuntimeError("Invalid fixture context")
     if any(key.upper().endswith("_PROXY") or key.upper().startswith(("OLLAMA_", "PYTHON"))
@@ -43,6 +43,14 @@ def exercise(failure):
                 or "authorization" in request.headers
                 or json.loads(request.content)["model"] != "fixture"):
             raise RuntimeError("Unexpected SDK request")
+        if hold:
+            from threading import Event
+
+            # A single byte on this worker's private pipe, after validating the POST.
+            sys.stdout.buffer.write(b"H")
+            sys.stdout.buffer.flush()
+            Event().wait(5)  # independent backstop, deliberately ignore cancellation
+            raise TimeoutError("Fixture backstop")
         if failure:
             return httpx.Response(503, json={"error": "fixture unavailable"})
         return httpx.Response(200, json={"message": {"role": "assistant", "content": "offline"}})

@@ -176,16 +176,18 @@ class _Attempt:
     execution: Execution = Execution.NOT_SENT
 
 
-def queued_text(*, simulate_error: bool = False, offline_sdk: bool = False) -> TextResult:
+def queued_text(*, simulate_error: bool = False, offline_sdk: bool = False,
+                hold_sdk: bool = False) -> TextResult:
     """Synthetic queue port. The worker cannot declare host cancellation or expiry."""
     from gideon.core.request_queue import in_queue_request
 
     uid = current_request_id()
     if (uid is None or not in_queue_request() or type(simulate_error) is not bool
-            or type(offline_sdk) is not bool):
+            or type(offline_sdk) is not bool or type(hold_sdk) is not bool
+            or (hold_sdk and (not offline_sdk or simulate_error))):
         raise ValueError("Expected a queued synthetic scenario.")
     attempt = _Attempt(offline_sdk=offline_sdk)
-    sample = ERROR_SAMPLE if simulate_error else SAMPLES[0]
+    sample = ERROR_SAMPLE if simulate_error else SAMPLES[1 if hold_sdk else 0]
     try:
         result = _run(uid, "text", 3, True, sample, attempt)
     except ChildExitUnconfirmed:
