@@ -7,12 +7,21 @@ from threading import Thread
 
 FRAME_LIMIT = 64
 TEXT_LIMIT = 256
+ERROR_SAMPLE = "fixture-error"
 SAMPLES = ("Hello, мир 🌍\n", "Я" * 128)
+
+
+def failure_frame(uid, call):
+    return b"v3 fail " + uid + b" " + call + b" 0\n"
+
+
+def _allowed(kind, text):
+    return text in SAMPLES or (kind == b"text" and text == ERROR_SAMPLE)
 
 
 def text_frame(kind, uid, call, text):
     if (kind not in (b"text", b"done") or type(text) is not str
-            or len(text) > TEXT_LIMIT or text not in SAMPLES
+            or len(text) > TEXT_LIMIT or not _allowed(kind, text)
             or not re.fullmatch(rb"[0-9a-f]{32}", uid)
             or not re.fullmatch(rb"[0-9a-f]{16}", call)):
         raise ValueError("Invalid synthetic frame.")
@@ -39,7 +48,7 @@ def read_text(header, stream, kind):
         text = body.decode("utf-8", errors="strict")
     except UnicodeDecodeError:
         return None
-    return (match[2], match[3], text) if text in SAMPLES else None
+    return (match[2], match[3], text) if _allowed(kind, text) else None
 
 
 def parse_request(frame):
@@ -56,7 +65,9 @@ def main():
         data = read_text(header, stream, b"text")
         if data is None:
             return 2
-        sys.stdout.buffer.write(text_frame(b"done", *data))
+        reply = (failure_frame(data[0], data[1]) if data[2] == ERROR_SAMPLE
+                 else text_frame(b"done", *data))
+        sys.stdout.buffer.write(reply)
         return 0
     request = parse_request(header)
     if request is None:
