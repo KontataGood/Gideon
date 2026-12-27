@@ -200,10 +200,13 @@ class Gideon:
 
         try:
             self.event_bus.publish(Event(type=EventType.SYSTEM_STARTED, data={}))
-        except BaseException:
-            # Preserve cleanup notifications for components that already started.
+        except BaseException as startup_error:
+            # A start listener may already have submitted work to the owned queue.
             try:
-                self.stop()
+                if not self.stop(timeout=1 if self._queued else 0):
+                    startup_error.add_note(
+                        "Shutdown incomplete. Retry stop(timeout=...) before restarting."
+                    )
             except Exception:
                 lifecycle_failure(Failure.ROLLBACK)
             raise
