@@ -39,6 +39,6 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install pytest httpx ollama
-      - run: python -m pytest -q tests/test_isolation.py tests/test_transport_shutdown.py tests/test_request_queue.py::test_composed_ollama_sdk_shutdown
+      - run: python -m pytest -q tests/test_event_ingress.py tests/test_isolation.py tests/test_transport_shutdown.py tests/test_request_queue.py::test_composed_ollama_sdk_shutdown
         env:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'

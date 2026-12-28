@@ -16,6 +16,18 @@ class Source:
     __slots__ = ()
 
 
+class Observation:
+    """Opaque, session-local retry key. Only an issued instance is recognised."""
+
+    __slots__ = ()
+
+
+class DeliveryStatus(NamedTuple):
+    receive_id: UUID
+    received_ns: int
+    pending: Receipt | None  # None means already claimed, not executed.
+
+
 class Envelope(NamedTuple):
     receive_id: UUID
     correlation_id: UUID
@@ -34,6 +46,8 @@ class EventIngress:
         self._kinds = kinds
         self._window = ChainWindow(clock=clock, capacity=capacity, ttl_ns=ttl_ns)
         self._pending: dict[UUID, tuple[Receipt, Envelope]] = {}
+        self._staged: tuple[Observation, Enum, str] | None = None
+        self._accepted: dict[Observation, tuple[Receipt, int]] = {}
         self._gate = Lock()
         self._busy = self._closed = self._cleaned = False
 
@@ -62,6 +76,8 @@ class EventIngress:
         if not self._cleaned:
             if not self._window.closed:
                 self._window.stop()
+            self._staged = None
+            self._accepted.clear()
             self._pending.clear()
             self._cleaned = True
 
@@ -69,13 +85,52 @@ class EventIngress:
         retained = self._window.retained_roots()
         for uid in self._pending.keys() - retained:
             del self._pending[uid]
+        for key, (ticket, _) in tuple(self._accepted.items()):
+            if ticket.root_id not in retained:
+                del self._accepted[key]
 
     def receive(self, source: Source, kind: Enum, label: str, data: dict) -> Receipt:
         """Call once per original observation. Retain the receipt for retries."""
         with self._operation():
-            return self._receive(source, kind, label, data)
+            return self._open(kind, self._validate(source, kind, label, data))[0]
 
-    def _receive(self, source: Source, kind: Enum, label: str, data: dict) -> Receipt:
+    def prepare(self, source: Source, kind: Enum, label: str, data: dict) -> Observation:
+        """Stage one immutable input before delivery. A newer input replaces it."""
+        with self._operation():
+            name = self._validate(source, kind, label, data)
+            key = Observation()
+            self._staged = key, kind, name
+            return key
+
+    def deliver(self, source: Source, key: Observation) -> DeliveryStatus:
+        """Accept the staged observation once or recover its live status."""
+        with self._operation():
+            if source is not self._source or type(key) is not Observation:
+                raise Denied("source")
+            if self._staged is not None and self._staged[0] is key:
+                _, kind, name = self._staged
+                self._staged = None
+                try:
+                    ticket, now = self._open(kind, name)
+                    self._accepted[key] = ticket, now
+                except Denied:
+                    raise
+                except BaseException:
+                    self._window.stop()
+                    raise
+            else:
+                record = self._accepted.get(key)
+                if record is None:
+                    raise Denied("inactive")
+                ticket, now = record
+                try:
+                    self._window.check(ticket)
+                finally:
+                    self._prune()
+            pending = ticket if ticket.event_id in self._pending else None
+            return DeliveryStatus(ticket.event_id, now, pending)
+
+    def _validate(self, source: Source, kind: Enum, label: str, data: dict) -> str:
         if source is not self._source or type(label) is not str or label != "ProcessWatcher":
             raise Denied("source")
         if type(kind) is not self._kinds or kind.name not in ("PROCESS_STARTED", "PROCESS_STOPPED"):
@@ -89,7 +144,9 @@ class EventIngress:
         if (type(name) is not str or len(name) > 255 or not name.isprintable()
                 or not name.strip() or len(name.encode("utf-8")) > 255):
             raise Denied("process")
+        return name
 
+    def _open(self, kind: Enum, name: str) -> tuple[Receipt, int]:
         try:
             ticket, now = self._window.open_received(uuid4())
         finally:
@@ -97,7 +154,7 @@ class EventIngress:
         self._pending[ticket.event_id] = ticket, Envelope(
             ticket.event_id, ticket.root_id, now, kind.name, name,
         )
-        return ticket
+        return ticket, now
 
     def claim(self, ticket: Receipt) -> Envelope:
         """Return the frozen snapshot only on the first live delivery attempt."""
