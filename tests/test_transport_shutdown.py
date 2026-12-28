@@ -371,3 +371,62 @@ def test_local_transfer_consumes_before_dispatch(transfer_host, lost):
         assert attempt(call, _LOCAL, _BODY)
     assert not attempt(call, _LOCAL, _BODY)
     state.accepted.assert_called_once_with(_LOCAL, _BODY)
+
+
+# Offline acceptance specification. These opaque fixture pins never authorize a run.
+def _pilot_profile():
+    return dict(
+        version="synthetic-build", service="fixture-instance",
+        listener="127.0.0.1:11434", only_loopback=True, peer_verified=True,
+        model="fixture:offline", digest="a" * 64, local_weights=True,
+        no_cloud="1", startup_line="Ollama cloud disabled: true",
+        same_start=True, egress_blocked=True, monitor_ready=True,
+        prompt="ping", single_use=True, deadline_seconds=30,
+    )
+
+
+def _preflight(snapshot):
+    expected = _pilot_profile()
+    return (type(snapshot) is dict and snapshot.keys() == expected.keys()
+            and all(type(snapshot[k]) is type(v) and snapshot[k] == v
+                    for k, v in expected.items()))
+
+
+def test_ollama_pilot_preflight_requires_complete_snapshot():
+    pilot_evidence = _pilot_profile()
+    assert _preflight(pilot_evidence)
+    for field in pilot_evidence:
+        partial = pilot_evidence.copy()
+        del partial[field]
+        assert not _preflight(partial)
+
+
+@pytest.mark.parametrize("change", [
+    {"version": "other"}, {"service": "replacement"}, {"peer_verified": False},
+    {"listener": "0.0.0.0:11434"}, {"only_loopback": False},
+    {"model": "fixture:cloud"}, {"digest": "b" * 64}, {"local_weights": False},
+    {"no_cloud": 1}, {"startup_line": "Ollama cloud disabled: false"},
+    {"same_start": False}, {"egress_blocked": False}, {"monitor_ready": False},
+    {"prompt": "other"}, {"single_use": 1}, {"deadline_seconds": 0}, {"tools": []},
+])
+def test_ollama_pilot_preflight_rejects_drift(change):
+    assert not _preflight(_pilot_profile() | change)
+
+
+def _pilot_verified(after, *, external_attempts, monitor_complete, posts, cleaned, confirmed):
+    return (_preflight(after) and monitor_complete is True
+            and type(external_attempts) is int and external_attempts == 0
+            and type(posts) is int and posts == 1
+            and cleaned is True and confirmed is True)
+
+
+def test_ollama_pilot_preflight_alone_cannot_confirm_a_run():
+    after = _pilot_profile()
+    evidence = dict(external_attempts=0, monitor_complete=True, posts=1,
+                    cleaned=True, confirmed=True)
+    assert _pilot_verified(after, **evidence)
+    assert not _pilot_verified(after | {"service": "replacement"}, **evidence)
+    for change in ({"external_attempts": 1}, {"external_attempts": None},
+                   {"monitor_complete": False}, {"posts": 2}, {"posts": 0},
+                   {"cleaned": False}, {"confirmed": False}):
+        assert not _pilot_verified(after, **(evidence | change))
