@@ -1045,7 +1045,7 @@ def test_guarded_transfer_permit(tracked, monkeypatch, case, caplog):
 
     assert chat.call_count == 2
     assert retry is None and second.reason == "provider_failure"
-    assert dispatch.call_count == state.post.call_count == len(children) == int(permitted)
+    assert dispatch.call_count == state.accepted.call_count == len(children) == int(permitted)
     assert "PRIVATE_FIXTURE_ONLY" not in caplog.text + repr((results, outcome, second))
     assert '"content":"ping"' not in caplog.text
     if permitted:
@@ -1066,8 +1066,11 @@ def test_guarded_transfer_permit(tracked, monkeypatch, case, caplog):
 
 
 @pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
-@pytest.mark.parametrize("case", ["ok", "revoked", "expired", "reissued", "recipient", "model", "sample"])
-def test_offline_post_checkpoint(tracked, case):
+@pytest.mark.parametrize("case", [
+    "ok", "revoked", "expired", "reissued", "recipient", "model", "sample",
+    "late_revoke", "late_revoke_lost",
+])
+def test_offline_post_checkpoint(tracked, monkeypatch, case):
     from gideon.ai._offline_ollama import MOCK_BODY, MOCK_ENDPOINT
     from tests.test_transport_shutdown import _transfer_host
 
@@ -1083,10 +1086,23 @@ def test_offline_post_checkpoint(tracked, case):
     consume = state.reserve(call)
     assert consume is not None
 
+    late = case in ("late_revoke", "late_revoke_lost")
+    if case == "late_revoke_lost":
+        sent, dropped = _drop_receipt(monkeypatch)
+
+    def after_acceptance(endpoint, body):
+        # The supervisor cannot send Y until this callback returns.
+        assert not state.locked()
+        assert revoke() is False
+        assert not consume(endpoint, body)
+
+    if late:
+        state.accepted.side_effect = after_acceptance
+
     def decide():
         # The worker has decoded IPC and checked the HTTPX request at this point.
         if case == "revoked":
-            revoke()
+            assert revoke() is True
         elif case == "expired":
             state.now = 5
         elif case == "reissued":
@@ -1101,12 +1117,22 @@ def test_offline_post_checkpoint(tracked, case):
     _, children, _ = tracked
     child, = children.values()
     # Exit 3 is reserved for Denied with an empty transport attempt list.
-    assert child.poll() == (0 if case == "ok" else 3)
+    accepted = case == "ok" or late
+    assert child.poll() == (0 if accepted else 3)
     assert not isolation.cleanup_pending(UID)
-    if case == "ok":
-        assert result.status == "ok"
-        assert not consume(MOCK_ENDPOINT, MOCK_BODY)
-        state.post.assert_called_once_with(MOCK_ENDPOINT, MOCK_BODY)
-    else:
+    assert not consume(MOCK_ENDPOINT, MOCK_BODY)
+    if not accepted:
         assert result.status == "invalid"
-        state.post.assert_not_called()
+        state.accepted.assert_not_called()
+        return
+
+    state.accepted.assert_called_once_with(MOCK_ENDPOINT, MOCK_BODY)
+    if case == "late_revoke_lost":
+        (_, uid, call_id, _), = sent
+        assert uid == UID.encode()
+        assert dropped == [(uid, call_id, isolation.SAMPLES[1])]
+        assert result.status == "invalid"
+        assert attempt.execution is isolation.Execution.UNKNOWN
+    else:
+        assert result.status == "ok"
+        assert attempt.execution is isolation.Execution.CONFIRMED
