@@ -247,6 +247,10 @@ _BODY = b'{"model":"fixture:v1","stream":false,"messages":[{"role":"user","conte
 
 @pytest.fixture
 def transfer_host():
+    return _transfer_host(_LOCAL, _BODY)
+
+
+def _transfer_host(expected_endpoint, expected_body):
     from threading import Lock
     from gideon.permissions import Permit
 
@@ -284,8 +288,8 @@ def transfer_host():
     def attempt(call, endpoint, body):
         with lock:
             if (active is None or call is not approved_call
-                    or type(endpoint) is not str or endpoint != _LOCAL
-                    or type(body) is not bytes or body != _BODY
+                    or type(endpoint) is not str or endpoint != expected_endpoint
+                    or type(body) is not bytes or body != expected_body
                     or not active.valid() or not active.consume()):
                 return False
         state.post(endpoint, body)

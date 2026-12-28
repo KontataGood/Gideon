@@ -881,7 +881,7 @@ def test_sdk_hold_requires_explicit_offline_mode(monkeypatch, options):
     dispatch.assert_not_called()
 
 
-def _offline_host(monkeypatch, *, hold):
+def _offline_host(monkeypatch, *, hold, admit=None):
     from gideon.ai import ollama_client
     from gideon.core import assistant
     from tests.test_assistant import FakeConfig, FakePlatform
@@ -889,6 +889,8 @@ def _offline_host(monkeypatch, *, hold):
     results = []
 
     def chat(**_):
+        if admit is not None and admit() is not True:
+            raise isolation.ProviderError("Offline transfer denied.")
         result = isolation.queued_text(offline_sdk=True, hold_sdk=hold)
         results.append(result)
         if result.status is isolation.TextStatus.ERROR:
@@ -972,10 +974,7 @@ def test_isolated_host_quarantine(job_double, monkeypatch):
     assert not results
 
 
-@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
-def test_isolated_host_lost_reply(tracked, monkeypatch, caplog):
-
-    _, children, _ = tracked
+def _drop_receipt(monkeypatch):
     encode, decode = isolation.text_frame, isolation.read_text
     sent, dropped = [], []
 
@@ -991,6 +990,13 @@ def test_isolated_host_lost_reply(tracked, monkeypatch, caplog):
 
     monkeypatch.setattr(isolation, "text_frame", capture)
     monkeypatch.setattr(isolation, "read_text", lose_body)
+    return sent, dropped
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
+def test_isolated_host_lost_reply(tracked, monkeypatch, caplog):
+    _, children, _ = tracked
+    sent, dropped = _drop_receipt(monkeypatch)
     app, chat, results = _offline_host(monkeypatch, hold=False)
     app.start()
     try:
@@ -1010,3 +1016,59 @@ def test_isolated_host_lost_reply(tracked, monkeypatch, caplog):
     diagnostic = repr(results) + repr(outcome) + caplog.text
     for marker in ("PRIVATE_FIXTURE_ONLY", "Traceback", "Hello, мир", "Я" * 128):
         assert marker not in diagnostic
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
+@pytest.mark.parametrize("case", ["denied", "expired", "recipient", "body", "ok", "lost"])
+def test_guarded_transfer_permit(tracked, monkeypatch, case, caplog):
+    from gideon.ai._offline_ollama import MOCK_BODY, MOCK_ENDPOINT
+    from tests.test_transport_shutdown import _transfer_host
+
+    _, children, _ = tracked
+    state, approve, _, attempt = _transfer_host(MOCK_ENDPOINT, MOCK_BODY)
+    call = object()
+    approve(call, case != "denied")
+    if case == "expired":
+        state.now = 5
+    endpoint = MOCK_ENDPOINT + "?extra" if case == "recipient" else MOCK_ENDPOINT
+    body = MOCK_BODY.replace(b"ping", b"PRIVATE_FIXTURE_ONLY") if case == "body" else MOCK_BODY
+
+    def admit():
+        return attempt(call, endpoint, body)
+
+    permitted = case in ("ok", "lost")
+    dispatch = Mock(wraps=isolation._supervise)
+    monkeypatch.setattr(isolation, "_supervise", dispatch)
+    if case == "lost":
+        # The guarded worker only emits a receipt after checking exactly one POST.
+        sent, dropped = _drop_receipt(monkeypatch)
+
+    app, chat, results = _offline_host(monkeypatch, hold=False, admit=admit)
+    app.start()
+    try:
+        first = app.submit("PRIVATE_FIXTURE_ONLY", timeout=8)
+        reply, outcome = first.result(timeout=5)
+        retry, second = app.submit("PRIVATE_FIXTURE_ONLY", timeout=8).result(timeout=5)
+    finally:
+        assert app.stop(timeout=3)
+
+    assert chat.call_count == 2
+    assert retry is None and second.reason == "provider_failure"
+    assert dispatch.call_count == state.post.call_count == len(children) == int(permitted)
+    assert "PRIVATE_FIXTURE_ONLY" not in caplog.text + repr((results, outcome, second))
+    assert '"content":"ping"' not in caplog.text
+    if permitted:
+        assert children[first.request_id].poll() == 0
+        assert not isolation.cleanup_pending(first.request_id)
+    if case == "ok":
+        assert (reply, outcome.reason) == ("verified", "ok")
+        assert results == [isolation.TextResult(isolation.TextStatus.SUCCESS, isolation.Execution.CONFIRMED)]
+    else:
+        assert reply is None and outcome.reason == "provider_failure"
+        if case == "lost":
+            (_, uid, call_id, _), = sent
+            assert uid == first.request_id.encode()
+            assert dropped == [(uid, call_id, isolation.SAMPLES[1])]
+            assert results == [isolation.TextResult(isolation.TextStatus.ERROR, isolation.Execution.UNKNOWN)]
+        else:
+            assert not results

@@ -1,8 +1,12 @@
 """Disposable -I -S test worker only. Fixed SDK, no network transport."""
-import json
 import os
 import sys
 from pathlib import Path
+
+
+MOCK_ENDPOINT = "http://mock.invalid:11434/api/chat"
+MOCK_BODY = (b'{"model":"fixture","stream":false,"messages":'
+             b'[{"role":"user","content":"ping"}],"tools":[]}')
 
 
 def _audit(event, args):
@@ -39,9 +43,9 @@ def exercise(failure, *, hold=False):
     def respond(request):
         attempts.append(request.url)
         if (len(attempts) != 1 or request.method != "POST"
-                or request.url != "http://mock.invalid:11434/api/chat"
+                or request.url != MOCK_ENDPOINT
                 or "authorization" in request.headers
-                or json.loads(request.content)["model"] != "fixture"):
+                or request.content != MOCK_BODY):
             raise RuntimeError("Unexpected SDK request")
         if hold:
             from threading import Event
