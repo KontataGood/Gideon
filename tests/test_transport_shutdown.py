@@ -254,14 +254,17 @@ def _transfer_host(expected_endpoint, expected_body):
     from threading import Lock
     from gideon.permissions import Permit
 
-    state = SimpleNamespace(now=0, post=Mock())
     lock = Lock()
+    state = SimpleNamespace(now=0, accepted=Mock(), locked=lock.locked)
     active = approved_call = None
 
     def revoke():
         nonlocal active
         with lock:
+            if active is None:
+                return False
             active = None
+            return True
 
     def approve(call, confirmed):
         nonlocal active, approved_call
@@ -278,6 +281,7 @@ def _transfer_host(expected_endpoint, expected_body):
                 nonlocal active
                 if not valid():
                     return False
+                # Acceptance linearizes here under the same lock as revoke().
                 active = None
                 return True
 
@@ -302,7 +306,7 @@ def _transfer_host(expected_endpoint, expected_body):
                     or type(body) is not bytes or body != expected_body
                     or not active.valid() or not active.consume()):
                 return False
-        state.post(endpoint, body)
+        state.accepted(endpoint, body)
         return True
 
     return state, approve, revoke, attempt
@@ -338,7 +342,7 @@ def test_local_transfer_denies_before_post(transfer_host, case):
         "mutable": bytearray(_BODY),
     }.get(case, _BODY)
     assert attempt(call, endpoint, body) is False
-    state.post.assert_not_called()
+    state.accepted.assert_not_called()
 
 
 @pytest.mark.parametrize("lost", [False, True])
@@ -348,10 +352,10 @@ def test_local_transfer_consumes_before_dispatch(transfer_host, lost):
     approve(call, True)
     state.now = 4
     if lost:
-        state.post.side_effect = TimeoutError
+        state.accepted.side_effect = TimeoutError
         with pytest.raises(TimeoutError):
             attempt(call, _LOCAL, _BODY)
     else:
         assert attempt(call, _LOCAL, _BODY)
     assert not attempt(call, _LOCAL, _BODY)
-    state.post.assert_called_once_with(_LOCAL, _BODY)
+    state.accepted.assert_called_once_with(_LOCAL, _BODY)
