@@ -561,35 +561,38 @@ def test_pilot_absolute_deadline(compose, monkeypatch, queued, elapsed, limit, r
                 interrupted.set()
                 raise
         clock.now += elapsed
-        return {"message": {"content": "fixture reply"}}
+        return "fixture reply"
 
-    sdk = Mock(chat=AsyncMock(side_effect=send), close=AsyncMock())
+    sdk = Mock(reply=AsyncMock(side_effect=send), close=AsyncMock())
 
     def make_queue(**options):
         return RequestQueue(clock=lambda: clock.now, **options)
 
     monkeypatch.setattr(assistant, "RequestQueue", make_queue)
-    host = compose(sdk, queued=True)
+    init = async_transport.AsyncTransport.__init__
+
+    def install_clock(transport, factory):
+        init(transport, factory)
+        monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: clock.now)
+
+    monkeypatch.setattr(async_transport.AsyncTransport, "__init__", install_clock)
+
+    def client(probe, budget):
+        budgets.append(budget)
+        return sdk
+
+    monkeypatch.setattr(async_transport.OfflineProbe, "__call__", client)
+    host = compose(None, queued=True, ai=async_transport.OfflineProbe(seconds=90))
     process = host.agent.process_result
 
     def dequeue(text, *, control):
-        # Test-only alternative to the production 60s transport cap. Use the
-        # queue's own control so there is no new 90s window at dispatch.
-        def pilot_budget(maximum):
-            assert maximum == 60
-            monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: clock.now)
-            remaining = control.remaining()
-            budgets.append(remaining)
-            return remaining
-
-        monkeypatch.setattr(async_transport, "transport_timeout", pilot_budget)
         dequeued.set()
         assert release.wait(3)
         return process(text, control=control)
 
     monkeypatch.setattr(host.agent, "process_result", dequeue)
     try:
-        ticket = host.submit("fixture", timeout=min(90, limit))
+        ticket = host.submit("fixture", timeout=limit)
         assert dequeued.wait(2)
         clock.now += queued
         if elapsed == "before":
@@ -611,6 +614,60 @@ def test_pilot_absolute_deadline(compose, monkeypatch, queued, elapsed, limit, r
     assert budgets == ([min(90, limit) - queued] if started else [])
     assert reply == ("fixture reply" if reason == "ok" else None)
     assert outcome.reason == reason
-    assert sdk.chat.await_count == sdk.close.await_count == int(started)
-    factory = sys.modules["ollama"].AsyncClient
-    assert [call.kwargs["timeout"] for call in factory.call_args_list] == budgets
+    assert sdk.reply.await_count == sdk.close.await_count == int(started)
+
+
+@pytest.mark.parametrize("seconds", [True, None, "90", 90.0, 0, 61, 91])
+def test_offline_probe_requires_explicit_integer(seconds):
+    from gideon.ai.async_transport import OfflineProbe
+
+    with pytest.raises(ValueError):
+        OfflineProbe(seconds=seconds)
+
+
+def test_probe_cannot_be_selected_by_model_or_request(compose):
+    from gideon.ai.async_transport import OfflineProbe
+    from gideon.ai.factory import AIFactory
+    from gideon.config.timeouts import Timeouts
+
+    with pytest.raises(ValueError):
+        Timeouts(transport_seconds=90)
+    with pytest.raises(ValueError):
+        AIFactory.create_client("offline", "90", queued=True)
+    host = compose(None, queued=True, ai=OfflineProbe())
+    try:
+        assert host.agent.request_timeout == 60
+        ticket = host.submit('{"seconds":90,"model":"offline"}', timeout=120)
+        assert ticket.result(timeout=2)[0] == "fixture reply"
+        assert host.agent.request_timeout == 60
+    finally:
+        assert host.stop(timeout=2)
+
+
+def test_offline_budget_cannot_be_claimed_by_another_factory(compose):
+    from gideon.ai.async_transport import OfflineProbe
+
+    observed = []
+
+    class Lookalike(OfflineProbe):
+        def __call__(self, budget):
+            observed.append(budget)
+            return super().__call__(budget)
+
+    host = compose(None, queued=True, ai=Lookalike(seconds=90))
+    try:
+        assert host.agent.request_timeout is None
+        assert host.submit("fixture", timeout=120).result(timeout=2)[0] == "fixture reply"
+        assert observed == [60]
+    finally:
+        assert host.stop(timeout=2)
+
+
+def test_offline_budget_respects_shorter_transport_cap():
+    from gideon.config.timeouts import Timeouts
+    from gideon.core.request_control import RequestControl, offline_remaining, request_scope
+
+    with request_scope(RequestControl(timeout=90), Timeouts(transport_seconds=20)):
+        assert offline_remaining(90) == 20
+    with request_scope(RequestControl()), pytest.raises(RuntimeError):
+        offline_remaining(90)

@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Generic, Protocol, TypeVar
 
 import httpx
@@ -10,6 +11,7 @@ from gideon.ai.transport import ProviderError, ProviderTimeout
 from gideon.config.timeouts import DEFAULT_TIMEOUTS
 from gideon.core.request_control import (
     RequestCancelled, RequestTimedOut, bind_transport_task, checkpoint, transport_timeout,
+    offline_remaining,
 )
 
 
@@ -39,6 +41,44 @@ async def _close(client: AsyncClient) -> None:
             raise asyncio.CancelledError()
 
 
+@dataclass(slots=True)
+class _ProbeClient:
+    closed: bool = False
+
+    async def close(self) -> None:
+        self.closed = True
+
+    async def reply(self) -> str:
+        if self.closed:
+            raise RuntimeError("Closed fixture.")
+        return "fixture reply"
+
+
+async def _fixture_reply(client: _ProbeClient) -> str:
+    return await client.reply()
+
+
+@dataclass(frozen=True, slots=True)
+class OfflineProbe:
+    """Host-injected queue double. No SDK, endpoint or caller-supplied send."""
+
+    seconds: int = 60
+
+    def __post_init__(self):
+        if type(self.seconds) is not int or self.seconds not in (60, 90):
+            raise ValueError("Expected an offline budget of 60 or 90 seconds.")
+
+    def __call__(self, budget: float) -> _ProbeClient:
+        return _ProbeClient()
+
+    def chat(self, messages, tools=None, think=False):
+        from gideon.core.request_queue import in_queue_request
+
+        if not in_queue_request():
+            raise ProviderError("Offline probe requires an owned queue.")
+        return run_queued_call(self, _fixture_reply)
+
+
 class AsyncTransport(Generic[C]):
     """The host owns the loop and call task. Each factory call transfers a fresh client."""
 
@@ -52,7 +92,10 @@ class AsyncTransport(Generic[C]):
         task = asyncio.current_task()
         if task is not None and task.cancelling():
             raise asyncio.CancelledError()
-        budget = transport_timeout(DEFAULT_TIMEOUTS.transport_seconds)
+        if type(self._factory) is OfflineProbe and send is _fixture_reply:
+            budget = offline_remaining(self._factory.seconds)
+        else:
+            budget = transport_timeout(DEFAULT_TIMEOUTS.transport_seconds)
         deadline = self._loop.time() + budget
         failure = None
         try:
