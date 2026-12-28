@@ -526,3 +526,89 @@ def test_pilot_budget_contract(compose, monkeypatch, queued, ready, finish, limi
     assert outcome.reason == reason
     assert reply == ("truncated" if reason == "ok" else None)
     assert send.call_count == close.call_count == int(queued < limit)
+
+
+@pytest.mark.parametrize("queued,elapsed,limit,reason", [
+    (0, 65.1386873, 120, "ok"),
+    (25, 64.999, 90, "ok"),
+    (25, 65, 90, "deadline"),
+    (25, 66, 90, "deadline"),
+    (10, 35, 45, "deadline"),
+    (90, 0, 90, "deadline"),
+    (0, "before", 90, "cancelled"),
+    (0, "during", 90, "cancelled"),
+])
+def test_pilot_absolute_deadline(compose, monkeypatch, queued, elapsed, limit, reason):
+    from gideon.ai import async_transport
+
+    clock = SimpleNamespace(now=100.0)
+    dequeued, release, entered = Event(), Event(), Event()
+    budgets = []
+    interrupted = Event()
+    pending = []
+    at_deadline = isinstance(elapsed, (int, float)) and queued + elapsed == min(90, limit) and elapsed > 0
+
+    async def send(**kwargs):
+        if elapsed == "during" or at_deadline:
+            future = asyncio.get_running_loop().create_future()
+            pending.append(future)
+            if at_deadline:
+                clock.now += elapsed  # wake the real asyncio timeout at the boundary
+            entered.set()
+            try:
+                await future
+            except asyncio.CancelledError:
+                interrupted.set()
+                raise
+        clock.now += elapsed
+        return {"message": {"content": "fixture reply"}}
+
+    sdk = Mock(chat=AsyncMock(side_effect=send), close=AsyncMock())
+
+    def make_queue(**options):
+        return RequestQueue(clock=lambda: clock.now, **options)
+
+    monkeypatch.setattr(assistant, "RequestQueue", make_queue)
+    host = compose(sdk, queued=True)
+    process = host.agent.process_result
+
+    def dequeue(text, *, control):
+        # Test-only alternative to the production 60s transport cap. Use the
+        # queue's own control so there is no new 90s window at dispatch.
+        def pilot_budget(maximum):
+            assert maximum == 60
+            monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: clock.now)
+            remaining = control.remaining()
+            budgets.append(remaining)
+            return remaining
+
+        monkeypatch.setattr(async_transport, "transport_timeout", pilot_budget)
+        dequeued.set()
+        assert release.wait(3)
+        return process(text, control=control)
+
+    monkeypatch.setattr(host.agent, "process_result", dequeue)
+    try:
+        ticket = host.submit("fixture", timeout=min(90, limit))
+        assert dequeued.wait(2)
+        clock.now += queued
+        if elapsed == "before":
+            assert host.cancel(ticket.request_id)
+        release.set()
+        if elapsed == "during":
+            assert entered.wait(2)
+            assert host.cancel(ticket.request_id)
+        reply, outcome = ticket.result(timeout=2)
+    finally:
+        release.set()
+        for future in pending:
+            if not future.done():
+                future.get_loop().call_soon_threadsafe(future.cancel)
+        assert host.stop(timeout=2)
+
+    started = elapsed != "before" and queued < min(90, limit)
+    assert interrupted.is_set() == (elapsed == "during" or at_deadline)
+    assert budgets == ([min(90, limit) - queued] if started else [])
+    assert reply == ("fixture reply" if reason == "ok" else None)
+    assert outcome.reason == reason
+    assert sdk.chat.await_count == sdk.close.await_count == int(started)
