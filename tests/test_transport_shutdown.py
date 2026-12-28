@@ -430,3 +430,99 @@ def test_ollama_pilot_preflight_alone_cannot_confirm_a_run():
                    {"monitor_complete": False}, {"posts": 2}, {"posts": 0},
                    {"cleaned": False}, {"confirmed": False}):
         assert not _pilot_verified(after, **(evidence | change))
+
+
+@pytest.mark.parametrize("elapsed, reason", [
+    (59.999, "ok"), (60, "provider_timeout"), (65.1386873, "provider_timeout"),
+])
+def test_pilot_default_async_deadline(compose, monkeypatch, elapsed, reason):
+    from gideon.ai.async_transport import AsyncTransport
+    from gideon.config.timeouts import DEFAULT_TIMEOUTS
+
+    # Only this request's private loop sees the synthetic elapsed time.
+    init = AsyncTransport.__init__
+    clock = SimpleNamespace(now=100.0)
+
+    def install_clock(transport, factory):
+        init(transport, factory)
+        monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: clock.now)
+
+    async def send(**kwargs):
+        clock.now += elapsed
+        return {"message": {"content": "late"}, "load_duration": 57945100700}
+
+    assert DEFAULT_TIMEOUTS.transport_seconds == 60
+    assert DEFAULT_TIMEOUTS.request_seconds is None
+    monkeypatch.setattr(AsyncTransport, "__init__", install_clock)
+    sdk = Mock(chat=AsyncMock(side_effect=send), close=AsyncMock())
+    host = compose(sdk, queued=True)
+    try:
+        reply, outcome = host.submit("fixture", timeout=90).result(timeout=2)
+    finally:
+        assert host.stop(timeout=2)
+    assert outcome.reason == reason
+    assert reply == ("late" if reason == "ok" else None)
+    sdk.chat.assert_awaited_once()
+    sdk.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("queued, ready, finish, limit, reason", [
+    (0, None, 65.1386873, 90, "ok"),       # No observable phase boundary.
+    (0, None, 80, 90, "ok"),              # No inferred 75-second cutoff.
+    (0, None, 90, 120, "deadline"),
+    (0, "cancel", 2, 90, "cancelled"),
+    (0, 57.9451007, 65.1386873, 90, "ok"),
+    (0, 75, 76, 90, "provider_timeout"),
+    (0, 76, 77, 90, "provider_timeout"),
+    (0, 10, 25, 90, "provider_timeout"),
+    (0, 10, 26, 90, "provider_timeout"),
+    (0, 74, 88.999, 90, "ok"),
+    (30, 55, 61, 90, "deadline"),         # Both phases fit, total does not.
+    (30, 15, 20, 50, "deadline"),         # A shorter caller deadline wins.
+    (90, None, 1, 90, "deadline"),
+])
+def test_pilot_budget_contract(compose, monkeypatch, queued, ready, finish, limit, reason):
+    from gideon.ai.transport import ProviderTimeout
+    from gideon.core.request_control import checkpoint
+
+    # Test-only provider with an optional ready event, no SDK or second send.
+    clock = SimpleNamespace(now=100.0)
+    host = compose(Mock())
+    host.own_queue(RequestQueue(workers=1, clock=lambda: clock.now))
+    process = host.agent.process_result
+    send, close = Mock(), Mock()
+
+    def dequeue(*args, **kwargs):
+        clock.now += queued
+        return process(*args, **kwargs)
+
+    def probe(**kwargs):
+        start = clock.now
+        send()
+        try:
+            if ready == "cancel":
+                host.agent.cancel_current()
+                checkpoint()
+            if ready is not None:
+                clock.now = start + ready
+                checkpoint()
+                if clock.now >= start + 75:
+                    raise ProviderTimeout()
+                response_end = clock.now + 15
+            clock.now = start + finish
+            checkpoint()
+            if ready is not None and clock.now >= response_end:
+                raise ProviderTimeout()
+            return "truncated"
+        finally:
+            close()
+
+    monkeypatch.setattr(host.agent, "process_result", dequeue)
+    monkeypatch.setattr(host.agent._ai, "chat", probe)
+    try:
+        reply, outcome = host.submit("fixture", timeout=min(90, limit)).result(timeout=2)
+    finally:
+        assert host.stop(timeout=2)
+    assert outcome.reason == reason
+    assert reply == ("truncated" if reason == "ok" else None)
+    assert send.call_count == close.call_count == int(queued < limit)
