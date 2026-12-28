@@ -107,13 +107,15 @@ def test_clock_rollback(host):
         receive(host)
 
 
-@pytest.mark.parametrize("phase", ["receive", "claim", "take"])
+@pytest.mark.parametrize("phase", ["receive", "claim", "take", "deliver", "recover"])
 def test_host_stop_during_operation(host, phase):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
-    ingress, _, clock = host
-    waiting = receive(host)
+    ingress, source, clock = host
+    key = prepare(host)
+    waiting = (receive(host) if phase == "deliver"
+               else ingress.deliver(source, key).pending)
     entered, release = Event(), Event()
     cleanup = Mock(wraps=ingress._window.stop)
     ingress._window.stop = cleanup
@@ -128,6 +130,8 @@ def test_host_stop_during_operation(host, phase):
     def run():
         if phase == "receive":
             receive(host)
+        elif phase in ("deliver", "recover"):
+            delivered.append(ingress.deliver(source, key))
         else:
             delivered.append(ingress.claim(waiting) if phase == "claim" else ingress.take())
 
@@ -138,8 +142,14 @@ def test_host_stop_during_operation(host, phase):
             assert entered.wait(2)
             with pytest.raises(Denied, match="busy"):
                 receive(host)
+            with pytest.raises(Denied, match="busy"):
+                ingress.deliver(source, key)
+            with pytest.raises(Denied, match="busy"):
+                ingress.claim(waiting)
             assert ingress.stop() is False
             assert ingress.stop() is False
+            with pytest.raises(Denied, match="closed"):
+                ingress.deliver(source, key)
             with pytest.raises(Denied, match="closed"):
                 receive(host)
             with pytest.raises(Denied, match="closed"):
@@ -152,7 +162,7 @@ def test_host_stop_during_operation(host, phase):
     assert ingress.stop() is True
     assert ingress.stop() is True
     cleanup.assert_called_once_with()
-    assert not delivered and not ingress._pending
+    assert not delivered and not ingress._pending and not ingress._accepted
     with pytest.raises(Denied, match="closed"):
         ingress.claim(waiting)
 
@@ -324,3 +334,71 @@ def test_unclaimed_expiry_releases_capacity_without_reopening(host):
             ingress.deliver(source, key)
     assert ingress.take().receive_id == fresh.receive_id
     assert ingress.take() is None
+
+
+@pytest.mark.parametrize("phase", ["deliver", "recover", "claim"])
+def test_receipt_contention_is_local_and_does_not_extend_ttl(host, phase):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    ingress, source, clock = host
+    key = prepare(host)
+    other = EventIngress(source, Kind, clock=lambda: 100, capacity=1, ttl_ns=10)
+    other_key = prepare((other, source, None))
+    if phase != "deliver":
+        original = ingress.deliver(source, key)
+        clock.return_value = 109
+    entered, release = Event(), Event()
+
+    def pause():
+        entered.set()
+        assert release.wait(5)
+        return clock.return_value
+
+    clock.side_effect = pause
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        if phase == "claim":
+            active = pool.submit(ingress.claim, original.pending)
+        else:
+            active = pool.submit(ingress.deliver, source, key)
+        try:
+            assert entered.wait(2)
+            with pytest.raises(Denied, match="busy"):
+                ingress.deliver(source, key)
+            if phase != "deliver":
+                with pytest.raises(Denied, match="busy"):
+                    ingress.claim(original.pending)
+            with pytest.raises(Denied, match="inactive"):
+                other.deliver(source, key)
+            peer = other.deliver(source, other_key)
+        finally:
+            release.set()
+        result = active.result(timeout=2)
+    clock.side_effect = None
+    clock.return_value = 109
+    with pytest.raises(Denied, match="source"):
+        ingress.deliver(Source(), key)
+    with pytest.raises(Denied, match="inactive"):
+        ingress.deliver(source, other_key)
+    with pytest.raises(Denied, match="inactive"):
+        ingress.claim(peer.pending)
+    recovered = ingress.deliver(source, key)
+    assert recovered.receive_id == result.receive_id != peer.receive_id
+    assert recovered.received_ns == 100
+    if phase == "deliver":
+        original = result
+    if phase != "claim":
+        assert recovered.pending is original.pending
+        assert ingress.claim(recovered.pending).receive_id == original.receive_id
+    assert ingress.deliver(source, key).pending is None
+    with pytest.raises(Denied, match="claimed"):
+        ingress.claim(original.pending)
+    assert ingress.take() is None
+    assert len(ingress._window.retained_roots()) == 1
+    clock.return_value = 110
+    with pytest.raises(Denied, match="inactive"):
+        ingress.deliver(source, key)
+    assert not ingress._accepted and not ingress._window.retained_roots()
+    assert ingress.stop()
+    assert other.claim(peer.pending).receive_id == peer.receive_id
+    assert other.stop()
