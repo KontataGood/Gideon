@@ -29,7 +29,9 @@ class RequestControl:
         ):
             raise ValueError("Expected a positive finite timeout in seconds.")
         self._clock = clock
-        self._deadline = None if timeout is None else clock() + timeout
+        self._admitted_timeout = timeout
+        self._started_at = None if timeout is None else clock()
+        self._deadline = None if timeout is None else self._started_at + timeout
         self._cancelled = Event()
         self._binding = Lock()
         self._transport_task: asyncio.Task | None = None
@@ -70,10 +72,14 @@ class RequestControl:
             raise RequestCancelled()
         if self._deadline is None:
             return None
-        seconds = self._deadline - self._clock()
+        now = self._clock()
+        if now < self._started_at:
+            raise RequestTimedOut()
+        seconds = self._deadline - now
         if not isfinite(seconds) or seconds <= 0:
             raise RequestTimedOut()
-        return seconds
+        # A same-tick subtraction can round above the original duration.
+        return min(seconds, self._admitted_timeout)
 
     def check(self) -> None:
         self.remaining()
@@ -101,7 +107,8 @@ def offline_remaining(seconds: int) -> float:
         raise RuntimeError("Missing request scope.")
     caller, configured, phase = active
     remaining = caller.remaining()
-    if remaining is None or remaining > seconds:
+    # Validate the original admission, even after time spent in the queue.
+    if remaining is None or caller._admitted_timeout > seconds:
         raise RuntimeError("Missing offline admission deadline.")
     if phase < DEFAULT_TIMEOUTS.transport_seconds:
         return transport_timeout(seconds)
