@@ -1010,13 +1010,14 @@ def test_isolated_host_lost_reply(tracked, monkeypatch, caplog):
 
 
 @pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
-@pytest.mark.parametrize("case", ["denied", "expired", "recipient", "body", "ok", "lost"])
+@pytest.mark.parametrize("case", ["denied", "expired", "recipient", "model", "digest", "body", "ok", "lost"])
 def test_guarded_transfer_permit(tracked, monkeypatch, case, caplog):
     from gideon.ai._offline_ollama import MOCK_BODY, MOCK_ENDPOINT
+    from gideon.ai.offline_admission import ProbeAdmission
     from tests.test_transport_shutdown import _transfer_host
 
     _, children, _ = tracked
-    state, approve, _, attempt = _transfer_host(MOCK_ENDPOINT, MOCK_BODY)
+    state, approve, _, _ = _transfer_host(MOCK_ENDPOINT, MOCK_BODY)
     call = object()
     approve(call, case != "denied")
     if case == "expired":
@@ -1024,8 +1025,9 @@ def test_guarded_transfer_permit(tracked, monkeypatch, case, caplog):
     endpoint = MOCK_ENDPOINT + "?extra" if case == "recipient" else MOCK_ENDPOINT
     body = MOCK_BODY.replace(b"ping", b"PRIVATE_FIXTURE_ONLY") if case == "body" else MOCK_BODY
 
-    def admit():
-        return attempt(call, endpoint, body)
+    model = "other" if case == "model" else "fixture"
+    digest = ("b" if case == "digest" else "a") * 64
+    admission = ProbeAdmission(state.bind(call), endpoint, model, digest, body)
 
     permitted = case in ("ok", "lost")
     dispatch = Mock(wraps=isolation._supervise)
@@ -1034,7 +1036,7 @@ def test_guarded_transfer_permit(tracked, monkeypatch, case, caplog):
         # The guarded worker only emits a receipt after checking exactly one POST.
         sent, dropped = _drop_receipt(monkeypatch)
 
-    app, chat, results = _offline_host(monkeypatch, hold=False, admit=admit)
+    app, chat, results = _offline_host(monkeypatch, hold=False, admit=admission.consume)
     app.start()
     try:
         first = app.submit("PRIVATE_FIXTURE_ONLY", timeout=8)
