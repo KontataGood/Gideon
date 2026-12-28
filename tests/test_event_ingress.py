@@ -228,3 +228,99 @@ def test_reentrant_stop_and_clock_error(host):
     assert not ingress._pending
     with pytest.raises(Denied, match="closed"):
         ingress.take()
+
+
+def prepare(host, data=None):
+    ingress, source, _ = host
+    return ingress.prepare(source, Kind.PROCESS_STARTED, "ProcessWatcher",
+                           {"process": "demo"} if data is None else data)
+
+
+def test_lost_ack_two_identical_observations(host):
+    ingress, source, clock = host
+    data = {"process": "demo"}
+    a = prepare(host, data)
+    data["process"] = "changed"
+    ingress.deliver(source, a)  # first reply lost
+    clock.return_value = 103
+    b = prepare(host)
+    second = ingress.deliver(source, b)
+    clock.return_value = 104
+    first = ingress.deliver(source, a)
+    assert first.pending is ingress.deliver(source, a).pending
+    assert first.receive_id != second.receive_id
+    assert (first.received_ns, second.received_ns) == (100, 103)
+    with pytest.raises(Denied, match="full"):
+        ingress.deliver(source, prepare(host))
+    event = ingress.take()
+    assert (event.receive_id, event.process) == (first.receive_id, "demo")
+    assert ingress.deliver(source, a) == first._replace(pending=None)
+    assert ingress.claim(second.pending).receive_id == second.receive_id
+    assert ingress.deliver(source, b).pending is None
+    assert ingress.take() is None
+    clock.return_value = 110
+    with pytest.raises(Denied, match="inactive"):
+        ingress.deliver(source, a)
+    assert ingress.deliver(source, b).received_ns == 103
+    clock.return_value = 113
+    with pytest.raises(Denied, match="inactive"):
+        ingress.deliver(source, b)
+    assert not ingress._accepted
+    with pytest.raises(Denied, match="inactive"):
+        ingress.deliver(source, a)
+    assert ingress.take() is None
+
+
+def test_observation_requires_original_key_and_session(host):
+    from copy import copy
+
+    ingress, source, clock = host
+    replaced = prepare(host)
+    key = prepare(host)
+    for invalid in (replaced, copy(key)):
+        with pytest.raises(Denied, match="inactive"):
+            ingress.deliver(source, invalid)
+    with pytest.raises(Denied, match="source"):
+        ingress.deliver(Source(), key)
+    assert ingress.take() is None
+    ingress.deliver(source, key)
+    assert ingress.stop()
+    assert not ingress._accepted
+    replacement = EventIngress(source, Kind, clock=clock, capacity=1, ttl_ns=10)
+    with pytest.raises(Denied, match="inactive"):
+        replacement.deliver(source, key)
+    assert replacement.take() is None
+
+
+def test_observation_binding_failure_closes_ingress(host, monkeypatch):
+    ingress, source, _ = host
+    original = ingress._open
+
+    def fail(*args):
+        original(*args)
+        raise RuntimeError("lost binding")
+
+    key = prepare(host)
+    monkeypatch.setattr(ingress, "_open", fail)
+    with pytest.raises(RuntimeError, match="lost binding"):
+        ingress.deliver(source, key)
+    with pytest.raises(Denied, match="closed"):
+        ingress.take()
+    assert not ingress._pending and not ingress._accepted
+
+
+def test_unclaimed_expiry_releases_capacity_without_reopening(host):
+    ingress, source, clock = host
+    old = prepare(host)
+    ingress.deliver(source, old)
+    ingress.deliver(source, prepare(host))
+    refused = prepare(host)
+    with pytest.raises(Denied, match="full"):
+        ingress.deliver(source, refused)
+    clock.return_value = 110
+    fresh = ingress.deliver(source, prepare(host))
+    for key in (old, refused):
+        with pytest.raises(Denied, match="inactive"):
+            ingress.deliver(source, key)
+    assert ingress.take().receive_id == fresh.receive_id
+    assert ingress.take() is None
