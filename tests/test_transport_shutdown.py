@@ -569,7 +569,7 @@ def _approved_probe():
 def test_pilot_absolute_deadline(compose, monkeypatch, queued, elapsed, limit, reason):
     from gideon.ai import async_transport
 
-    clock = SimpleNamespace(now=100.0)
+    clock = SimpleNamespace(now=38.009 if queued == 0 else 100.0)
     dequeued, release, entered = Event(), Event(), Event()
     budgets = []
     interrupted = Event()
@@ -729,3 +729,48 @@ def test_probe_admission(compose, monkeypatch, case):
         assert reply == "fixture reply" and outcome.reason == "ok"
     else:
         assert reply is None and outcome.reason == "provider_failure"
+
+
+@pytest.mark.parametrize("start,limit", [(4.001, 60), (38.009, 90)])
+@pytest.mark.parametrize("cap", [20, 60])
+def test_offline_budget_rounding_at_admission(start, limit, cap):
+    from gideon.config.timeouts import Timeouts
+    from gideon.core.request_control import (
+        RequestControl, RequestTimedOut, offline_remaining, request_scope,
+    )
+
+    now = start
+    assert (start + limit) - start > limit  # Same tick, one ULP above the budget.
+    control = RequestControl(timeout=limit, clock=lambda: now)
+    with request_scope(control, Timeouts(transport_seconds=cap)):
+        assert offline_remaining(limit) == (20 if cap == 20 else limit)
+        now = start + limit - 1
+        assert offline_remaining(limit) == 1
+        now = start + limit
+        with pytest.raises(RequestTimedOut):
+            offline_remaining(limit)
+
+
+def test_offline_budget_rejects_oversized_admission_even_after_wait():
+    from math import nextafter
+    from gideon.core.request_control import RequestControl, offline_remaining, request_scope
+
+    now = 38.009
+    control = RequestControl(timeout=nextafter(90, 91), clock=lambda: now)
+    now += 1
+    with request_scope(control), pytest.raises(RuntimeError, match="admission deadline"):
+        offline_remaining(90)
+
+
+@pytest.mark.parametrize("bad_tick", [37, float("nan"), float("inf")])
+def test_offline_budget_rejects_invalid_clock(bad_tick):
+    from gideon.core.request_control import (
+        RequestControl, RequestTimedOut, offline_remaining, request_scope,
+    )
+
+    now = 38.009
+    control = RequestControl(timeout=90, clock=lambda: now)
+    with request_scope(control):
+        now = bad_tick
+        with pytest.raises(RequestTimedOut):
+            offline_remaining(90)
