@@ -213,8 +213,11 @@ def test_strict_factory_rejects_other_modes_and_platforms(monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
-def test_strict_guard_failure_has_no_fallback(monkeypatch):
-    send = Mock(side_effect=isolation.ProviderError("unavailable"))
+@pytest.mark.parametrize("failure", [False, True])
+def test_strict_guard_single_dispatch(monkeypatch, failure):
+    send = Mock(return_value="verified")
+    if failure:
+        send.side_effect = isolation.ProviderError("unavailable")
     monkeypatch.setattr(isolation, "queued_synthetic", send)
     monkeypatch.setattr(assistant.PlatformFactory, "create", FakePlatform)
     monkeypatch.setattr(assistant, "load_system_prompt", lambda: "offline")
@@ -223,7 +226,9 @@ def test_strict_guard_failure_has_no_fallback(monkeypatch):
     host.start()
     try:
         ticket = host.submit("offline")
-        assert ticket.result(timeout=2)[1].reason == "provider_failure"
+        reply, outcome = ticket.result(timeout=2)
+        expected = (None, "provider_failure") if failure else ("verified", "ok")
+        assert (reply, outcome.reason) == expected
         send.assert_called_once_with(mode="echo", guarded=True)
     finally:
         assert host.stop(timeout=2)
