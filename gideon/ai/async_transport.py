@@ -7,6 +7,7 @@ from typing import Generic, Protocol, TypeVar
 
 import httpx
 
+from gideon.ai.offline_admission import ProbeAdmission
 from gideon.ai.transport import ProviderError, ProviderTimeout
 from gideon.config.timeouts import DEFAULT_TIMEOUTS
 from gideon.core.request_control import (
@@ -63,6 +64,7 @@ class OfflineProbe:
     """Host-injected queue double. No SDK, endpoint or caller-supplied send."""
 
     seconds: int = 60
+    admission: ProbeAdmission | None = None
 
     def __post_init__(self):
         if type(self.seconds) is not int or self.seconds not in (60, 90):
@@ -76,6 +78,9 @@ class OfflineProbe:
 
         if not in_queue_request():
             raise ProviderError("Offline probe requires an owned queue.")
+        checkpoint()
+        if type(self.admission) is not ProbeAdmission or not self.admission.consume():
+            raise ProviderError("Offline probe denied.")
         return run_queued_call(self, _fixture_reply)
 
 

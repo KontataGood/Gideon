@@ -308,6 +308,23 @@ def _transfer_host(expected_endpoint, expected_body):
             original = active
         return lambda endpoint, body: attempt(call, endpoint, body, original)
 
+    def bind(call):
+        from gideon.ai._offline_ollama import MOCK_BODY, MOCK_ENDPOINT
+
+        if expected_endpoint != MOCK_ENDPOINT or expected_body != MOCK_BODY:
+            return None
+        with lock:
+            if call is not approved_call or active is None:
+                return None
+            original = active
+
+        def valid():
+            with lock:
+                return original.valid()
+
+        return Permit(valid, lambda: attempt(call, expected_endpoint, expected_body, original))
+
+    state.bind = bind
     state.reserve = reserve
 
     def attempt(call, endpoint, body, original=None):
@@ -528,6 +545,17 @@ def test_pilot_budget_contract(compose, monkeypatch, queued, ready, finish, limi
     assert send.call_count == close.call_count == int(queued < limit)
 
 
+def _approved_probe():
+    from gideon.ai._offline_ollama import MOCK_BODY, MOCK_ENDPOINT
+    from gideon.ai.offline_admission import ProbeAdmission
+
+    state, approve, revoke, _ = _transfer_host(MOCK_ENDPOINT, MOCK_BODY)
+    call = object()
+    approve(call, True)
+    admission = ProbeAdmission(state.bind(call), MOCK_ENDPOINT, "fixture", "a" * 64, MOCK_BODY)
+    return admission, state, revoke
+
+
 @pytest.mark.parametrize("queued,elapsed,limit,reason", [
     (0, 65.1386873, 120, "ok"),
     (25, 64.999, 90, "ok"),
@@ -582,7 +610,7 @@ def test_pilot_absolute_deadline(compose, monkeypatch, queued, elapsed, limit, r
         return sdk
 
     monkeypatch.setattr(async_transport.OfflineProbe, "__call__", client)
-    host = compose(None, queued=True, ai=async_transport.OfflineProbe(seconds=90))
+    host = compose(None, queued=True, ai=async_transport.OfflineProbe(90, _approved_probe()[0]))
     process = host.agent.process_result
 
     def dequeue(text, *, control):
@@ -634,7 +662,7 @@ def test_probe_cannot_be_selected_by_model_or_request(compose):
         Timeouts(transport_seconds=90)
     with pytest.raises(ValueError):
         AIFactory.create_client("offline", "90", queued=True)
-    host = compose(None, queued=True, ai=OfflineProbe())
+    host = compose(None, queued=True, ai=OfflineProbe(admission=_approved_probe()[0]))
     try:
         assert host.agent.request_timeout == 60
         ticket = host.submit('{"seconds":90,"model":"offline"}', timeout=120)
@@ -654,7 +682,7 @@ def test_offline_budget_cannot_be_claimed_by_another_factory(compose):
             observed.append(budget)
             return super().__call__(budget)
 
-    host = compose(None, queued=True, ai=Lookalike(seconds=90))
+    host = compose(None, queued=True, ai=Lookalike(90, _approved_probe()[0]))
     try:
         assert host.agent.request_timeout is None
         assert host.submit("fixture", timeout=120).result(timeout=2)[0] == "fixture reply"
@@ -671,3 +699,33 @@ def test_offline_budget_respects_shorter_transport_cap():
         assert offline_remaining(90) == 20
     with request_scope(RequestControl()), pytest.raises(RuntimeError):
         offline_remaining(90)
+
+
+@pytest.mark.parametrize("case", ["missing", "revoked", "expired", "restart", "once"])
+def test_probe_admission(compose, monkeypatch, case):
+    from gideon.ai import async_transport
+
+    admission, state, revoke = _approved_probe()
+    if case == "missing":
+        admission = None
+    elif case == "revoked":
+        assert revoke()
+    elif case == "expired":
+        state.now = 5
+    elif case == "restart":
+        state.restart()
+
+    dispatch = Mock(wraps=async_transport.run_queued_call)
+    monkeypatch.setattr(async_transport, "run_queued_call", dispatch)
+    host = compose(None, queued=True, ai=async_transport.OfflineProbe(admission=admission))
+    try:
+        reply, outcome = host.submit("fixture").result(timeout=2)
+        retry, second = host.submit("fixture").result(timeout=2)
+    finally:
+        assert host.stop(timeout=2)
+    assert retry is None and second.reason == "provider_failure"
+    assert dispatch.call_count == state.accepted.call_count == int(case == "once")
+    if case == "once":
+        assert reply == "fixture reply" and outcome.reason == "ok"
+    else:
+        assert reply is None and outcome.reason == "provider_failure"
