@@ -257,6 +257,17 @@ def _transfer_host(expected_endpoint, expected_body):
     lock = Lock()
     state = SimpleNamespace(now=0, accepted=Mock(), locked=lock.locked)
     active = approved_call = None
+    session = object()
+
+    def restart():
+        nonlocal session, active, approved_call
+        with lock:
+            if session is None:
+                raise RuntimeError("Retired host")
+            session = active = approved_call = None
+        return _transfer_host(expected_endpoint, expected_body)
+
+    state.restart = restart
 
     def revoke():
         nonlocal active
@@ -270,12 +281,13 @@ def _transfer_host(expected_endpoint, expected_body):
         nonlocal active, approved_call
         with lock:
             active = None
-            if confirmed is not True:
+            if session is None or confirmed is not True:
                 return
+            owner = session
             expires = state.now + 5
 
             def valid():
-                return active is permit and state.now < expires
+                return session is owner and active is permit and state.now < expires
 
             def consume():
                 nonlocal active

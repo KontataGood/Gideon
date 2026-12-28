@@ -1136,3 +1136,63 @@ def test_offline_post_checkpoint(tracked, monkeypatch, case):
     else:
         assert result.status == "ok"
         assert attempt.execution is isolation.Execution.CONFIRMED
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_transfer_host_restart(monkeypatch, lost):
+    from gideon.ai._offline_ollama import MOCK_BODY, MOCK_ENDPOINT
+    from tests.test_transport_shutdown import _transfer_host
+
+    unknown = isolation.TextResult(isolation.TextStatus.ERROR, isolation.Execution.UNKNOWN)
+    confirmed = isolation.TextResult(isolation.TextStatus.SUCCESS, isolation.Execution.CONFIRMED)
+    ipc = Mock(side_effect=[unknown, confirmed] if lost else [confirmed])
+    monkeypatch.setattr(isolation, "queued_text", ipc)
+    call = object()
+    old, approve, _, old_attempt = _transfer_host(MOCK_ENDPOINT, MOCK_BODY)
+    approve(call, True)
+    stale = old.reserve(call)
+    assert stale is not None
+
+    def submit(app):
+        reply, outcome = app.submit("fixture", timeout=3).result(timeout=2)
+        return reply, outcome.reason
+
+    denied = (None, "provider_failure")
+    if lost:
+        app, _, results = _offline_host(
+            monkeypatch, hold=False, admit=lambda: stale(MOCK_ENDPOINT, MOCK_BODY))
+        app.start()
+        try:
+            assert submit(app) == denied
+        finally:
+            assert app.stop(timeout=2)
+        assert results == [unknown]
+        ipc.assert_called_once()
+
+    fresh, grant, _, attempt = old.restart()
+    # Keep the same call identity and clock to isolate session retirement.
+    assert not stale(MOCK_ENDPOINT, MOCK_BODY)
+    assert old.reserve(call) is None
+    approve(call, True)
+    assert old.reserve(call) is None
+    assert not old_attempt(call, MOCK_ENDPOINT, MOCK_BODY)
+    assert fresh.reserve(call) is None
+    current = stale
+    app, _, results = _offline_host(
+        monkeypatch, hold=False, admit=lambda: current(MOCK_ENDPOINT, MOCK_BODY))
+    app.start()
+    try:
+        assert submit(app) == denied
+        assert not attempt(call, MOCK_ENDPOINT, MOCK_BODY)
+        grant(call, True)
+        assert submit(app) == denied
+        assert ipc.call_count == int(lost)
+        fresh.accepted.assert_not_called()
+        current = fresh.reserve(call)
+        assert submit(app) == ("verified", "ok")
+        assert submit(app) == denied
+    finally:
+        assert app.stop(timeout=2)
+    assert results == [confirmed]
+    assert ipc.call_count == int(lost) + 1
+    fresh.accepted.assert_called_once_with(MOCK_ENDPOINT, MOCK_BODY)
