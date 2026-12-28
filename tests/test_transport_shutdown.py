@@ -285,9 +285,19 @@ def _transfer_host(expected_endpoint, expected_body):
             active = permit
             approved_call = call
 
-    def attempt(call, endpoint, body):
+    def reserve(call):
+        with lock:
+            if call is not approved_call or active is None or not active.valid():
+                return None
+            original = active
+        return lambda endpoint, body: attempt(call, endpoint, body, original)
+
+    state.reserve = reserve
+
+    def attempt(call, endpoint, body, original=None):
         with lock:
             if (active is None or call is not approved_call
+                    or (original is not None and active is not original)
                     or type(endpoint) is not str or endpoint != expected_endpoint
                     or type(body) is not bytes or body != expected_body
                     or not active.valid() or not active.consume()):

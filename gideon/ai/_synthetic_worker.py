@@ -31,7 +31,7 @@ def text_frame(kind, uid, call, text):
     return b" ".join((b"v3", kind, uid, call, str(len(body)).encode("ascii"))) + b"\n" + body
 
 
-def read_text(header, stream, kind):
+def read_text(header, stream, kind, *, gated=False):
     if type(header) is not bytes or len(header) > FRAME_LIMIT:
         return None
     match = re.fullmatch(
@@ -42,7 +42,7 @@ def read_text(header, stream, kind):
     if size > TEXT_LIMIT:
         return None
     body = stream.read(size)
-    if len(body) != size or stream.read(1) != b"":
+    if len(body) != size or stream.read(1) != (b"\n" if gated else b""):
         return None
     try:
         text = body.decode("utf-8", errors="strict")
@@ -61,8 +61,13 @@ def parse_request(frame):
 def main():
     stream = sys.stdin.buffer.raw  # no buffered lock held at interpreter shutdown
     header = stream.readline(FRAME_LIMIT + 1)
+    gated = header == b"gate-v1\n" and sys.argv[1:] == ["--offline-sdk"]
+    if gated:
+        header = stream.readline(FRAME_LIMIT + 1)
+        if not header.startswith(b"v3 "):
+            return 2
     if header.startswith(b"v3 "):
-        data = read_text(header, stream, b"text")
+        data = read_text(header, stream, b"text", gated=gated)
         if data is None:
             return 2
         if sys.argv[1:] == ["--offline-sdk"]:
@@ -71,7 +76,11 @@ def main():
 
             try:
                 fixture = runpy.run_path(str(Path(__file__).with_name("_offline_ollama.py")))
-                fixture["exercise"](data[2] == ERROR_SAMPLE, hold=data[2] == SAMPLES[1])
+                if gated and data[2] != SAMPLES[0]:
+                    return 2
+                if fixture["exercise"](data[2] == ERROR_SAMPLE, hold=data[2] == SAMPLES[1],
+                                       gated=gated) is False:
+                    return 3  # denied before any mock transport attempt
             except Exception:
                 return 2
             if data[2] != ERROR_SAMPLE:

@@ -28,7 +28,7 @@ def _dependencies():
     sys.path.append(str(packages))
 
 
-def exercise(failure, *, hold=False):
+def exercise(failure, *, hold=False, gated=False):
     if not sys.flags.isolated or not sys.flags.no_site or type(failure) is not bool:
         raise RuntimeError("Invalid fixture context")
     if any(key.upper().endswith("_PROXY") or key.upper().startswith(("OLLAMA_", "PYTHON"))
@@ -39,14 +39,23 @@ def exercise(failure, *, hold=False):
     import httpx
 
     attempts, clients = [], []
+    authorized = not gated
 
-    def respond(request):
-        attempts.append(request.url)
-        if (len(attempts) != 1 or request.method != "POST"
+    class Denied(Exception):
+        pass
+
+    def check(request):
+        if (request.method != "POST"
                 or request.url != MOCK_ENDPOINT
                 or "authorization" in request.headers
                 or request.content != MOCK_BODY):
             raise RuntimeError("Unexpected SDK request")
+
+    def respond(request):
+        attempts.append(request.url)
+        if not authorized or len(attempts) != 1:
+            raise RuntimeError("Unexpected dispatch")
+        check(request)
         if hold:
             from threading import Event
 
@@ -66,9 +75,23 @@ def exercise(failure, *, hold=False):
         kwargs.update(transport=httpx.MockTransport(respond), trust_env=False, follow_redirects=False)
         return kwargs
 
+    def authorize(request):
+        nonlocal authorized
+        if authorized:
+            raise Denied
+        check(request)
+        sys.stdout.buffer.write(b"?")
+        sys.stdout.buffer.flush()
+        stream = sys.stdin.buffer.raw
+        if stream.read(1) != b"Y" or stream.read(1) != b"":
+            raise Denied
+        authorized = True
+
     class Local(httpx.Client):
         def __init__(self, **kwargs):
             super().__init__(**options(kwargs))
+            if gated:
+                self.event_hooks["request"].append(authorize)
             clients.append(self)
 
     class LocalAsync(httpx.AsyncClient):
@@ -82,6 +105,10 @@ def exercise(failure, *, hold=False):
         with ollama.Client(host="http://mock.invalid:11434", timeout=1) as client:
             try:
                 response = client.chat(model="fixture", messages=[{"role": "user", "content": "ping"}])
+            except Denied:
+                if attempts:
+                    raise RuntimeError("Unexpected dispatch")
+                return False
             except ollama.ResponseError as error:
                 valid = failure and error.status_code == 503
             else:
