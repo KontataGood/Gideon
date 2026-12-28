@@ -612,3 +612,5 @@ def test_pilot_absolute_deadline(compose, monkeypatch, queued, elapsed, limit, r
     assert reply == ("fixture reply" if reason == "ok" else None)
     assert outcome.reason == reason
     assert sdk.chat.await_count == sdk.close.await_count == int(started)
+    factory = sys.modules["ollama"].AsyncClient
+    assert [call.kwargs["timeout"] for call in factory.call_args_list] == budgets
