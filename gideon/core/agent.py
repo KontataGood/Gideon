@@ -5,6 +5,7 @@ from threading import Lock
 from gideon.config.timeouts import DEFAULT_TIMEOUTS, Timeouts
 from gideon.ai.isolation import ChildExitUnconfirmed
 from gideon.ai.context import ContextManager
+from gideon.ai.async_transport import OfflineProbe
 from gideon.ai.tool_call import ToolCall, ToolCallBatch
 from gideon.ai.transport import ProviderError, ProviderTimeout
 from gideon.core.diagnostics import request_finished
@@ -52,7 +53,10 @@ class Agent:
 
     @property
     def request_timeout(self) -> float | None:
-        return self._timeouts.request_seconds
+        limit = self._timeouts.request_seconds
+        if type(self._ai) is OfflineProbe:
+            return min(self._ai.seconds, limit) if limit is not None else self._ai.seconds
+        return limit
 
     def _resume(self) -> None:
         with self._lock:

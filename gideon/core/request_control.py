@@ -94,6 +94,20 @@ def transport_timeout(maximum: float) -> float:
     return min(value for value in budgets if value is not None)
 
 
+def offline_remaining(seconds: int) -> float:
+    """Reuse the admission deadline. Never start an unbounded offline call."""
+    active = _current.get()
+    if active is None:
+        raise RuntimeError("Missing request scope.")
+    caller, configured, phase = active
+    remaining = caller.remaining()
+    if remaining is None or remaining > seconds:
+        raise RuntimeError("Missing offline admission deadline.")
+    if phase < DEFAULT_TIMEOUTS.transport_seconds:
+        return transport_timeout(seconds)
+    return min(remaining, configured.remaining() or remaining)
+
+
 def wait_for_cancellation(seconds: float) -> None:
     """Cooperative adapter pause. Return on normal expiry, raise on request stop."""
     if type(seconds) not in (float, int) or not 0 <= seconds <= 3600:
