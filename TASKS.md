@@ -109,3 +109,39 @@
 - [x] Проверить на двойниках единый срок 90 с от приёма, передачу остатка в async SDK, отмену и однократную очистку.
 - [x] Ограничить профиль 90 с точным типом OfflineProbe и фиксированным ответом. Проверить валидацию, отмену и запрет повышения лимита другими клиентами.
 - [x] Вынести проверку фиксированного профиля и потребление Permit в ProbeAdmission для OfflineProbe и тестового пути до IPC.
+
+## Stage 1 review
+
+**Этап открыт.** Срез [#67](https://github.com/KontataGood/Gideon/pull/67)
+на `1fed0d91`. [CI базы](https://github.com/KontataGood/Gideon/actions/runs/52391638118)
+прошёл на Linux и в поднаборе Windows. Имена модулей ниже относятся к tests/.
+В этой ревизии добавлена успешная ветка test_strict_guard_single_dispatch.
+
+| Критерий | Проверяемое свидетельство | Граница результата |
+|---|---|---|
+| RequestRouter и совместимость CLI | test_request_router.py — test_direct_route и test_ai_fallback. test_ai_factory.py — test_ollama_factory_keeps_sync_default | Синхронный путь сохранён. CLI вызывает process_result напрямую. Очередь выбирает хост |
+| Agent и ошибки инструментов | test_outcomes.py — test_partial_when_stopped_between_calls и test_cli_timeout_after_effect_reports_partial_without_replay | Частичный результат и отсутствие повтора проверены для встроенного исполнителя. Фактический эффект ОС не подтверждается |
+| События | test_lifecycle.py — test_both_subscriber_lists_are_snapshotted. test_event_contract.py — test_mutation_during_delivery_is_a_known_difference | Порядок локальной рассылки определён. Изменение подписок во время доставки различается между шинами |
+| Приём корней | test_event_ingress.py — test_receipt_contention_is_local_and_does_not_extend_ttl. test_chain_retention.py — test_replay_cross_root_and_foreign_handles | Только один сеанс и TTL. Нет переноса квитанций через рестарт. Реальный адаптер относится к Stage 2 |
+| Запуск и очистка | test_lifecycle.py — test_transition_has_one_owner. test_request_queue.py — test_queued_start_rollback. test_runtime_safety.py — test_cleanup_is_independent_and_once_per_shutdown | Откат и однократная очистка проверены. При незавершённом вызове требуется повторная проверка stop |
+| Конфигурация и диагностика | test_runtime_settings.py — test_explicit_control_cannot_extend_configured_deadline. test_runtime_safety.py — test_failure_has_no_traceback_or_raw_values | Проверены ограничение срока и штатная диагностика. Внешние обработчики за пределами проверки |
+| Очередь и async | test_request_queue.py — test_busy_overflow_cancel_pending_and_reuse, test_async_cancel_by_ticket_preserves_neighbor_and_worker и test_composed_ollama_sdk_shutdown | Отмена изолирована, закрытие SDK проверено на MockTransport. Блокирующий sync может удерживать остановку |
+| Строгий допуск | test_transport_shutdown.py — test_strict_guard_single_dispatch, test_strict_host_shutdown и test_legacy_stays_incomplete_until_sdk_returns | Успех, отказ и отмена через фабрику проверены с двойником supervisor. Штатные SDK не допущены |
+| Изоляция | test_isolation.py — test_isolated_host_shutdown и test_isolated_host_quarantine | Отдельный стенд с собственным worker и перехваченным HTTP. Карантин проверен на двойнике. Это не гарантия выхода любого процесса |
+| Разрешения | test_permission_execution.py — test_model_cannot_borrow_direct_or_create_grants и test_revoke_during_batch | Проверены разделение полномочий и отзыв. До реальных эффектов нужны доверенный канал и подтверждение идентичности нативных ресурсов |
+
+### Ближайшие проверки
+
+1. В облачном CI соединить строгую конфигурацию Gideon с настоящим
+   защищённым синтетическим echo без замены queued_synthetic. Через submit
+   проверить один запуск, ответ и подтверждённый выход до очистки на обеих ОС.
+   Использовать отслеживание и резервную очистку только своих детей из test_isolation.
+2. До интеграции шин согласовать поведение общей подписки, добавленной
+   адресным обработчиком во время публикации. Зафиксировать выбранный
+   порядок на двух последовательных синтетических публикациях с отпиской
+   между ними. Сейчас test_global_subscription_added_during_targeted_delivery
+   фиксирует различие. Решение не требует запуска наблюдателя.
+
+Ни одна из этих проверок не разрешает реальный пилот. Для него действуют
+отдельные условия [протокола](OLLAMA_PILOT.md). Устойчивое хранение
+идентификаторов между сеансами требует отдельного решения.
