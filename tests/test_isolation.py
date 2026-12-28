@@ -791,15 +791,6 @@ def test_sdk_switch_cannot_be_a_module_or_path(monkeypatch):
     launch.assert_not_called()
 
 
-def _sdk_marker_ready(stream):
-    if sys.platform == "win32":
-        import _winapi
-        import msvcrt
-        return _winapi.PeekNamedPipe(msvcrt.get_osfhandle(stream.fileno()), 0)[0] > 0
-    import select
-    return bool(select.select([stream], [], [], 0)[0])
-
-
 def _watch_sdk_entry(monkeypatch):
     from threading import Event
 
@@ -807,7 +798,7 @@ def _watch_sdk_entry(monkeypatch):
     wait = isolation._wait
 
     def watch(child, seconds):
-        if not entered.is_set() and not child.stdout.closed and _sdk_marker_ready(child.stdout):
+        if not entered.is_set() and not child.stdout.closed and isolation._sdk_marker_ready(child.stdout):
             assert child.stdout.read(1) == b"H"
             entered.set()
         return wait(child, seconds)
@@ -1072,3 +1063,50 @@ def test_guarded_transfer_permit(tracked, monkeypatch, case, caplog):
             assert results == [isolation.TextResult(isolation.TextStatus.ERROR, isolation.Execution.UNKNOWN)]
         else:
             assert not results
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
+@pytest.mark.parametrize("case", ["ok", "revoked", "expired", "reissued", "recipient", "model", "sample"])
+def test_offline_post_checkpoint(tracked, case):
+    from gideon.ai._offline_ollama import MOCK_BODY, MOCK_ENDPOINT
+    from tests.test_transport_shutdown import _transfer_host
+
+    # Compare the worker's single fixed profile against the host's own approval.
+    endpoint = MOCK_ENDPOINT + "?extra" if case == "recipient" else MOCK_ENDPOINT
+    body = {
+        "model": MOCK_BODY.replace(b"fixture", b"other"),
+        "sample": MOCK_BODY.replace(b"ping", b"pong"),
+    }.get(case, MOCK_BODY)
+    state, approve, revoke, _ = _transfer_host(endpoint, body)
+    call = object()
+    approve(call, True)
+    consume = state.reserve(call)
+    assert consume is not None
+
+    def decide():
+        # The worker has decoded IPC and checked the HTTPX request at this point.
+        if case == "revoked":
+            revoke()
+        elif case == "expired":
+            state.now = 5
+        elif case == "reissued":
+            revoke()
+            approve(call, True)
+        return consume(MOCK_ENDPOINT, MOCK_BODY)
+
+    gate = Mock(side_effect=decide)
+    attempt = isolation._Attempt(offline_sdk=True, before_post=gate)
+    result = isolation._run(UID, "text", 3, True, isolation.SAMPLES[0], attempt)
+    gate.assert_called_once_with()
+    _, children, _ = tracked
+    child, = children.values()
+    # Exit 3 is reserved for Denied with an empty transport attempt list.
+    assert child.poll() == (0 if case == "ok" else 3)
+    assert not isolation.cleanup_pending(UID)
+    if case == "ok":
+        assert result.status == "ok"
+        assert not consume(MOCK_ENDPOINT, MOCK_BODY)
+        state.post.assert_called_once_with(MOCK_ENDPOINT, MOCK_BODY)
+    else:
+        assert result.status == "invalid"
+        state.post.assert_not_called()

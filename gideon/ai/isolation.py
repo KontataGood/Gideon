@@ -5,6 +5,7 @@ import re
 import select
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -174,6 +175,7 @@ class TextResult:
 class _Attempt:
     offline_sdk: bool = False
     execution: Execution = Execution.NOT_SENT
+    before_post: Callable[[], bool] | None = None
 
 
 def queued_text(*, simulate_error: bool = False, offline_sdk: bool = False,
@@ -224,6 +226,14 @@ def _run(request_id, mode, timeout, guarded, sample, attempt=None):
             _active.remove(request_id)
 
 
+def _sdk_marker_ready(stream):
+    if sys.platform == "win32":
+        import _winapi
+        import msvcrt
+        return _winapi.PeekNamedPipe(msvcrt.get_osfhandle(stream.fileno()), 0)[0] > 0
+    return bool(select.select([stream], [], [], 0)[0])
+
+
 def _supervise(request_id, mode, timeout, guarded, sample, attempt):
     uid = request_id.encode("ascii")
     call = token_hex(8).encode("ascii")
@@ -237,6 +247,9 @@ def _supervise(request_id, mode, timeout, guarded, sample, attempt):
     env = {"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}
     checkpoint()
     offline_sdk = attempt is not None and attempt.offline_sdk
+    gate = attempt.before_post if offline_sdk else None
+    if gate is not None:
+        frame = b"gate-v1\n" + frame + b"\n"
     windows = guarded and sys.platform == "win32"
     if windows:
         from gideon.ai._windows_job import _JobChild
@@ -265,7 +278,7 @@ def _supervise(request_id, mode, timeout, guarded, sample, attempt):
                 attempt.execution = Execution.UNKNOWN
             if child.stdin.write(frame) != len(frame):
                 raise ProviderError("Incomplete synthetic dispatch.")
-            if mode == "stall":
+            if gate is not None or mode == "stall":
                 child.stdin.flush()  # EOF releases the worker on owner loss or cleanup.
             else:
                 child.stdin.close()
@@ -274,7 +287,20 @@ def _supervise(request_id, mode, timeout, guarded, sample, attempt):
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     break
+                if gate is not None and _sdk_marker_ready(child.stdout):
+                    if child.stdout.read(1) != b"?":
+                        raise ProviderError("Invalid SDK checkpoint.")
+                    checkpoint()
+                    allowed = gate() is True
+                    gate = None
+                    checkpoint()
+                    if allowed and monotonic() < deadline:
+                        child.stdin.write(b"Y")
+                    child.stdin.close()
+                    continue
                 if _wait(child, min(remaining, 0.02)):
+                    if gate is not None:
+                        raise ProviderError("Missing SDK checkpoint.")
                     if sample is None:
                         reply = child.stdout.read(FRAME_LIMIT + 1)
                         valid = (child.returncode == 0 and _valid_reply(reply, identity)
