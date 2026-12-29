@@ -112,9 +112,9 @@
 
 ## Stage 1 review
 
-**Этап открыт.** Сверка по [#72](https://github.com/KontataGood/Gideon/pull/72) на `8148ad34`.
-[CI](https://github.com/KontataGood/Gideon/actions/runs/52616908987) проверил
-772 теста Linux и два отдельных теста SDK, 267 тестов в поднаборе Windows.
+**Этап открыт.** Сверка по [#75](https://github.com/KontataGood/Gideon/pull/75) на `f42a45a8`.
+[CI](https://github.com/KontataGood/Gideon/actions/runs/52618404619) проверил
+778 тестов Linux и два отдельных теста SDK, 273 тестов в поднаборе Windows.
 Пропущены соответственно два и пять. Имена модулей относятся к tests/.
 
 | Критерий | Проверяемое свидетельство | Граница результата |
@@ -139,6 +139,9 @@
 | [#70](https://github.com/KontataGood/Gideon/pull/70) | Снимок подписок A, B, C и самоотписка | Сторонние слушатели Autom Task не проверены |
 | [#71](https://github.com/KontataGood/Gideon/pull/71) | Восстановление квитанции в IngressBridge и один вызов | Только исходный ключ в пределах TTL сеанса |
 | [#72](https://github.com/KontataGood/Gideon/pull/72) | test_bridge_stop_during_forward проверяет пять точек остановки | После False ранее допущенная публикация ещё возможна |
+| [#73](https://github.com/KontataGood/Gideon/pull/73) | ADR запрещает автоматическую выдачу после перезапуска | Только решение, устойчивого источника нет |
+| [#74](https://github.com/KontataGood/Gideon/pull/74) | receipt различает приём, публикацию и неизвестный исход | Не подтверждает эффект слушателя |
+| [#75](https://github.com/KontataGood/Gideon/pull/75) | test_only_one_bus_can_bind_and_publish и test_bridge_confirmation_race | Один мост на вход, доверенная сборка |
 
 - [x] Политика восстановления для текущего источника определена. Старый ключ
   отклоняется в test_observation_requires_original_key_and_session. Это смена
@@ -161,3 +164,8 @@
 Эти проверки не разрешают реальный пилот. Для него действуют
 отдельные условия [протокола](OLLAMA_PILOT.md). Устойчивое хранение
 идентификаторов между сеансами требует отдельного решения.
+
+## Stage 2 · Подготовка формата правил
+
+- [x] Проверить [предпросмотр одного правила](RULE_PREVIEW.md) на синтетических данных.
+- [ ] Согласовать формат хранения, версионирование и семантику расписаний до записи правил.
