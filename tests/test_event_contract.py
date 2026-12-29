@@ -466,12 +466,16 @@ def test_bridge_recovers_without_republishing(bridge_host):
     assert [event.data for event in seen] == [{"process": "demo"}]
 
 
-def test_bridge_listener_failure_is_terminal(bridge_host):
+def test_bridge_listener_failure_is_terminal(bridge_host, monkeypatch):
+    from unittest.mock import Mock
     from gideon.core.chain_retention import Denied
 
     bridge, ingress, source, bus, _ = bridge_host
     key = ingress.prepare(source, ProcessKind.PROCESS_STARTED, "ProcessWatcher", {"process": "a"})
     calls = []
+
+    claim = Mock(wraps=ingress.claim)
+    monkeypatch.setattr(ingress, "claim", claim)
 
     def fail(event):
         calls.append(event)
@@ -483,7 +487,9 @@ def test_bridge_listener_failure_is_terminal(bridge_host):
     bus.subscribe_all(calls.append)
     with pytest.raises(RuntimeError, match="listener"):
         bridge.forward(source, key)
-    assert isinstance(bridge.forward(source, key), UUID)
+    recovered = bridge.forward(source, key)
+    assert isinstance(recovered, UUID) and bridge.forward(source, key) == recovered
+    claim.assert_called_once()
     assert len(calls) == 1
 
 
@@ -516,3 +522,83 @@ def test_bridge_revoke_at_claim_or_in_listener(bridge_host, before, monkeypatch)
     with pytest.raises(Denied, match="closed"):
         bridge.forward(source, key)
     assert len(calls) == int(not before)
+
+
+@pytest.mark.parametrize("phase", ["before_claim", "after_claim", "publish", "listener", "error"])
+def test_bridge_stop_during_forward(bridge_host, monkeypatch, phase):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event as BarrierEvent
+    from gideon.core.chain_retention import Denied
+
+    bridge, ingress, source, bus, _ = bridge_host
+    key = ingress.prepare(source, ProcessKind.PROCESS_STARTED, "ProcessWatcher", {"process": "a"})
+    entered, release = BarrierEvent(), BarrierEvent()
+    claim, publish = ingress.claim, bus.publish
+    trace = []
+
+    def pause():
+        entered.set()
+        assert release.wait(5)
+
+    def observe_claim(ticket):
+        if phase == "before_claim":
+            pause()
+        snapshot = claim(ticket)
+        trace.append("claimed")
+        if phase == "after_claim":
+            pause()
+        return snapshot
+
+    def observe_publish(event):
+        if phase == "publish":  # admitted, before the bus snapshots subscribers
+            pause()
+        trace.append("published")
+        publish(event)
+
+    def listener(event):
+        trace.append("listener")
+        if phase in ("listener", "error"):
+            pause()
+            assert bridge.stop() is False
+            with pytest.raises(Denied, match="closed"):
+                bridge.forward(source, key)
+            if phase == "error":
+                raise RuntimeError("listener")
+
+    monkeypatch.setattr(ingress, "claim", observe_claim)
+    monkeypatch.setattr(bus, "publish", observe_publish)
+    bus.subscribe_all(listener)
+    bus.subscribe_all(lambda event: trace.append("next"))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        active = pool.submit(bridge.forward, source, key)
+        try:
+            assert entered.wait(2)
+            with pytest.raises(Denied, match="busy"):
+                bridge.forward(source, key)
+            assert bridge.stop() is False
+            with pytest.raises(Denied, match="closed"):
+                bridge.forward(source, key)
+            assert bridge.stop() is False
+        finally:
+            release.set()
+        if phase in ("before_claim", "after_claim"):
+            with pytest.raises(Denied, match="closed"):
+                active.result(timeout=2)
+        elif phase == "error":
+            with pytest.raises(RuntimeError, match="listener"):
+                active.result(timeout=2)
+        else:
+            assert isinstance(active.result(timeout=2), UUID)
+
+    assert bridge.stop() is True
+    with pytest.raises(Denied, match="closed"):
+        bridge.forward(source, key)
+    with pytest.raises(Denied, match="closed"):
+        ingress.prepare(source, ProcessKind.PROCESS_STARTED, "ProcessWatcher", {"process": "b"})
+    if phase == "before_claim":
+        assert trace == []
+    elif phase == "after_claim":
+        assert trace == ["claimed"]
+    else:
+        expected = ["claimed", "published", "listener"]
+        assert trace == (expected if phase == "error" else expected + ["next"])
