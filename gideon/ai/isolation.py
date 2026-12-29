@@ -94,7 +94,9 @@ def _finish(child):
         try:
             getattr(child, action)()
         except OSError:
-            if child.poll() is not None:
+            # A failed signal says nothing about a concurrent exit. Observe
+            # the same handle for this stage's existing budget before escalation.
+            if _wait(child, timeout):
                 return "exited"
             continue
         if _wait(child, timeout):
