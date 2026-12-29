@@ -632,10 +632,113 @@ def test_bridge_receipt_never_admits_or_replays_a_claim(bridge_host):
 
 
 def test_bridge_publication_with_no_listeners_is_local(bridge_host):
+    from gideon.core.chain_retention import Denied
+
     bridge, ingress, source, _, _ = bridge_host
     key = ingress.prepare(source, ProcessKind.PROCESS_STARTED, "ProcessWatcher", {"process": "a"})
     bridge.forward(source, key)  # lost response
     receipt = bridge.receipt(source, key)
     assert receipt.publication is Publication.PUBLISHED
-    other = IngressBridge(ingress, EventBus())
-    assert other.receipt(source, key) == BridgeReceipt(receipt.receive_id, Publication.UNKNOWN)
+
+    with pytest.raises(Denied, match="bound"):
+        IngressBridge(ingress, EventBus())
+    assert bridge.receipt(source, key) == receipt
+
+
+def test_only_one_bus_can_bind_and_publish():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from gideon.core.chain_retention import Denied
+    from gideon.core.event_ingress import EventIngress, Source
+
+    source = Source()
+    ingress = EventIngress(source, ProcessKind, clock=lambda: 10, capacity=1, ttl_ns=5)
+    buses = [EventBus(), EventBus()]
+    calls = []
+    start = Barrier(2)
+
+    def bind(index):
+        buses[index].subscribe_all(lambda event: calls.append(index))
+        start.wait(timeout=5)
+        try:
+            return IngressBridge(ingress, buses[index])
+        except Denied as error:
+            assert str(error) == "bound"
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        bridges = list(pool.map(bind, range(2)))
+    (winner,) = [i for i, item in enumerate(bridges) if item is not None]
+    bridge = bridges[winner]
+    key = ingress.prepare(source, ProcessKind.PROCESS_STARTED, "ProcessWatcher", {"process": "a"})
+    uid = bridge.forward(source, key)
+    assert bridge.receipt(source, key) == BridgeReceipt(uid, Publication.PUBLISHED)
+    assert bridge.forward(source, key) == uid
+    assert calls == [winner]
+    assert bridge.stop()
+    with pytest.raises(Denied, match="closed"):
+        IngressBridge(ingress, buses[1 - winner])
+
+
+@pytest.mark.parametrize("phase", ["external_claim", "expiry", "stop"])
+def test_bridge_confirmation_race(bridge_host, monkeypatch, phase):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event as Signal
+    from gideon.core.chain_retention import Denied
+
+    bridge, ingress, source, bus, clock = bridge_host
+    key = ingress.prepare(source, ProcessKind.PROCESS_STARTED, "ProcessWatcher", {"process": "a"})
+    status = ingress.deliver(source, key)
+    entered, release = Signal(), Signal()
+    original = ingress.claim
+    calls = []
+
+    def pause():
+        entered.set()
+        assert release.wait(5)
+
+    def delayed_claim(ticket):
+        pause()
+        return original(ticket)
+
+    def listener(event):
+        calls.append(event)
+        if phase != "external_claim":
+            pause()
+
+    bus.subscribe_all(listener)
+    if phase == "external_claim":
+        monkeypatch.setattr(ingress, "claim", delayed_claim)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        active = pool.submit(bridge.forward, source, key)
+        try:
+            assert entered.wait(2)
+            with pytest.raises(Denied, match="busy"):
+                bridge.receipt(source, key)
+            if phase == "external_claim":
+                original(status.pending)
+            else:
+                with pytest.raises(Denied, match="claimed"):
+                    original(status.pending)
+                if phase == "expiry":
+                    clock[0] = 15
+                    with pytest.raises(Denied, match="inactive"):
+                        ingress.deliver(source, key)
+                else:
+                    assert bridge.stop() is False
+        finally:
+            release.set()
+        if phase == "external_claim":
+            with pytest.raises(Denied, match="claimed"):
+                active.result(timeout=2)
+            assert bridge.receipt(source, key).publication is Publication.UNKNOWN
+            assert bridge.forward(source, key) == status.receive_id
+            assert not calls
+        else:
+            assert active.result(timeout=2) == status.receive_id
+            reason = "inactive" if phase == "expiry" else "closed"
+            with pytest.raises(Denied, match=reason):
+                bridge.receipt(source, key)
+            with pytest.raises(Denied, match=reason):
+                bridge.forward(source, key)
+            assert len(calls) == 1
