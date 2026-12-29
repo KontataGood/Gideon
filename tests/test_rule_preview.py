@@ -4,7 +4,8 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from gideon.core.rule_preview import (
-    ProcessStartedPreview, decode_preview, encode_preview, parse_process_started,
+    PreviewEntry, ProcessStartedPreview, decode_preview, decode_preview_set,
+    encode_preview, encode_preview_set, parse_process_started,
 )
 
 
@@ -133,3 +134,68 @@ def test_portable_v1_requires_all_fields():
 def test_portable_encoder_rechecks_input(invalid):
     with pytest.raises(ValueError):
         encode_preview(invalid)
+
+
+def entries(count):
+    return tuple(PreviewEntry(f"item-{i}", ProcessStartedPreview("Пример", "demo.exe", False))
+                 for i in range(count))
+
+
+def test_set_round_trip_keeps_order_and_distinct_ids():
+    original = entries(16)[::-1]
+    raw = encode_preview_set(original)
+    assert decode_preview_set(raw.ljust(8192)) == original
+    assert encode_preview_set(decode_preview_set(raw)) == raw
+    assert encode_preview_set(original[::-1]) != raw
+    assert json.loads(raw)["rules"][0]["preview"] == json.loads(encode_preview(original[0].preview))
+    with pytest.raises(ValueError):
+        decode_preview(raw)
+    with pytest.raises(ValueError):
+        decode_preview_set(encode_preview(original[0].preview))
+
+
+def test_set_bounds_and_duplicates():
+    raw = encode_preview_set(entries(1))
+    item = json.loads(raw)["rules"][0]
+    for invalid in (raw.ljust(8193), raw.replace(b'"id":', b'"id":"other","id":'),
+                    raw.replace(b'"name":', b'"name":"other","name":'),
+                    encode({"version": 1, "rules": [item], "schedule": {}}),
+                    encode({"version": 1, "rules": [item | {"actions": []}]}),
+                    encode({"version": 1, "rules": [{"preview": item["preview"]}]}),
+                    encode({"version": True, "rules": [item]}),
+                    encode({"version": 2, "rules": [item]}),
+                    encode({"version": 1, "rules": []}),
+                    encode({"version": 1, "rules": [item, item]}),
+                    encode({"version": 1, "rules": [item | {"id": f"a{i}"} for i in range(17)]})):
+        with pytest.raises(ValueError):
+            decode_preview_set(invalid)
+    large = ProcessStartedPreview("x" * 255, "y" * 255, True)
+    for invalid in ((), entries(17), entries(1) * 2, list(entries(1)),
+                    (PreviewEntry("../x", large),),
+                    (PreviewEntry("x", ProcessStartedPreview("demo", "run()", True)),),
+                    tuple(PreviewEntry(f"a{i}", large) for i in range(16))):
+        with pytest.raises(ValueError):
+            encode_preview_set(invalid)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("actions", []), ("schedule", {}), ("command", "marker"),
+    ("name", "../example"), ("process", "C:\\demo"), ("process", "run()"),
+    ("version", 2), ("enabled", 1),
+])
+def test_bad_last_entry_rejects_whole_snapshot(field, value):
+    previous = entries(1)
+    current = previous
+    document = json.loads(encode_preview_set(entries(3)))
+    document["rules"][-1]["preview"][field] = value
+    with pytest.raises(ValueError):
+        current = decode_preview_set(encode(document))
+    assert current is previous
+
+
+@pytest.mark.parametrize("bad_id", [None, 1, "", "X", "a" * 33, "a/b", "item-0"])
+def test_set_requires_unique_literal_ids(bad_id):
+    document = json.loads(encode_preview_set(entries(2)))
+    document["rules"][1]["id"] = bad_id
+    with pytest.raises(ValueError):
+        decode_preview_set(encode(document))
