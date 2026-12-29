@@ -101,6 +101,15 @@ def test_error_after_spawn_still_reaps_child(monkeypatch):
                 child.wait(timeout=5)
 
 
+def _confirm_tracked_exit(uid, child):
+    """After teardown, reconcile only a retained handle owned by this test."""
+    with isolation._guard:
+        entry = isolation._pending.get(uid)
+        if entry is None or entry.child is not child:
+            return
+    assert isolation.confirm_exit(uid)
+
+
 @pytest.fixture
 def tracked(monkeypatch):
     from threading import Event
@@ -142,6 +151,8 @@ def tracked(monkeypatch):
                 if child.poll() is None:
                     child.kill()
                     child.wait(timeout=5)
+            for uid, child in children.items():
+                _confirm_tracked_exit(uid, child)
 
 
 def agent(mode="stall", *, guarded=False):
@@ -505,6 +516,28 @@ def job_double(monkeypatch):
         api.win.WaitForSingleObject.return_value = 0
         api.close.side_effect = None
         assert isolation.confirm_exit(UID)
+
+
+def test_late_job_exit_needs_confirmation_after_poll(job_double):
+    from gideon.ai._windows_job import _JobChild
+
+    child = _JobChild()
+    assert child.start()
+    # Hold the process handle unsignalled through escalation and both checks.
+    with pytest.raises(isolation.ChildExitUnconfirmed):
+        isolation._cleanup(child, UID)
+    for _ in range(2):
+        assert isolation.confirm_exit(UID, budget=0.05) is False
+    assert isolation.cleanup_pending(UID)
+    job_double.win.WaitForSingleObject.return_value = 0
+    assert child.poll() == 98  # previous teardown stopped here
+    with pytest.raises(isolation.ProviderError, match="quarantined"):
+        isolation.supervise_synthetic("cd" * 16, mode="echo", timeout=1, guarded=True)
+    _confirm_tracked_exit(UID, object())
+    assert isolation.cleanup_pending(UID)
+    _confirm_tracked_exit(UID, child)
+    assert not isolation.cleanup_pending(UID)
+    job_double.spawn.assert_called_once()
 
 
 @pytest.mark.parametrize("member", [True, False])
@@ -873,7 +906,7 @@ def test_sdk_hold_requires_explicit_offline_mode(monkeypatch, options):
 
 
 @pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
-@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("cancel", [False, True, "after_exit"])
 def test_strict_host_native_echo(tracked, monkeypatch, cancel):
     from threading import Event
     from gideon.core import assistant
@@ -882,13 +915,22 @@ def test_strict_host_native_echo(tracked, monkeypatch, cancel):
     _, children, _ = tracked
     entered, release = Event(), Event()
     wait, finish = isolation._wait, isolation._finish
-    completed, exits = [], []
+    completed, exits, waits = [], [], []
 
     def after_dispatch(child, seconds):
         if child.stdin.closed and not entered.is_set():
+            if cancel == "after_exit":
+                # Hold the reply unread until the owned handle signals exit.
+                assert wait(child, 2)
             entered.set()
             assert release.wait(5)
-        return wait(child, seconds)
+        try:
+            exited = wait(child, seconds)
+        except OSError as error:
+            waits.append((seconds, "error", getattr(error, "winerror", None)))
+            raise
+        waits.append((seconds, exited))
+        return exited
 
     def observe_exit(child):
         status = finish(child)
@@ -912,7 +954,7 @@ def test_strict_host_native_echo(tracked, monkeypatch, cancel):
             assert not exits
         release.set()
         reply, outcome = ticket.result(timeout=5)
-        assert (reply, outcome.reason) == ((None, "cancelled") if cancel else ("ok", "ok"))
+        assert (reply, outcome.reason) == ((None, "cancelled") if cancel else ("ok", "ok")), waits
         assert app.stop(timeout=3)
     finally:
         release.set()
