@@ -518,6 +518,46 @@ def job_double(monkeypatch):
         assert isolation.confirm_exit(UID)
 
 
+@pytest.mark.parametrize("exit_ms", [50, 51, 251, 751])
+def test_job_exit_after_denied_termination(job_double, exit_ms):
+    """Virtual time advances only through waits on the owned process handle."""
+    from gideon.ai._windows_job import _JobChild
+
+    api = job_double
+    elapsed = 0
+
+    def wait(handle, ms):
+        nonlocal elapsed
+        assert handle == "process"
+        elapsed = min(exit_ms, elapsed + ms)
+        return 0 if elapsed == exit_ms else 258
+
+    api.win.WaitForSingleObject.side_effect = wait
+    api.win.TerminateProcess.side_effect = PermissionError("synthetic")
+    child = _JobChild()
+    assert child.start()
+    try:
+        if exit_ms > 750:
+            with pytest.raises(isolation.ChildExitUnconfirmed):
+                isolation._cleanup(child, UID)
+            assert isolation.cleanup_pending(UID)
+            api.close.assert_not_called()
+            assert elapsed == 750
+            assert not isolation.confirm_exit(UID, budget=0)
+            assert isolation.confirm_exit(UID, budget=0.05)
+        else:
+            assert isolation._cleanup(child, UID) == ("grace" if exit_ms == 50 else "exited")
+        assert elapsed == exit_ms
+        assert api.win.TerminateProcess.call_count == int(exit_ms > 50) + int(exit_ms > 250)
+        assert [call.args[0] for call in api.close.call_args_list] == ["process", "job"]
+        assert not isolation.cleanup_pending(UID)
+        api.spawn.assert_called_once()
+    finally:
+        api.win.WaitForSingleObject.side_effect = None
+        api.win.WaitForSingleObject.return_value = 0
+        assert isolation.confirm_exit(UID)
+
+
 def test_late_job_exit_needs_confirmation_after_poll(job_double):
     from gideon.ai._windows_job import _JobChild
 
