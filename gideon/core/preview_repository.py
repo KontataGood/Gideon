@@ -1,5 +1,6 @@
 """Inert preview snapshots. No filesystem or execution adapter."""
 
+from enum import Enum
 from threading import Lock
 from typing import NamedTuple, Protocol
 
@@ -49,8 +50,35 @@ class PreviewStore(Protocol):
         ...
 
 
+class SlotState(Enum):
+    PREVIOUS = "previous"
+    EXPECTED = "expected"
+    UNEXPECTED = "unexpected"
+
+
+class Reconciliation(NamedTuple):
+    state: SlotState
+    snapshot: PreviewSnapshot | None
+
+
 class UnconfirmedWrite(Exception):
-    """Read the slot again before deciding how to proceed."""
+    """Observe the original slot once per explicit call, without writing."""
+
+    def __init__(self, store: PreviewStore, previous: tuple[int, bytes], expected: tuple[int, bytes]):
+        super().__init__("Read preview state before another update")
+        self._store = store
+        self._previous = previous
+        self._expected = expected
+
+    def reconcile(self) -> Reconciliation:
+        revision, raw = self._store.read()
+        _validate_revision(revision)
+        snapshot = PreviewSnapshot(revision, decode_preview_set(raw))
+        if (revision, raw) == self._expected:
+            return Reconciliation(SlotState.EXPECTED, snapshot)
+        if (revision, raw) == self._previous:
+            return Reconciliation(SlotState.PREVIOUS, snapshot)
+        return Reconciliation(SlotState.UNEXPECTED, None)
 
 
 class StoredPreviews:
@@ -71,12 +99,14 @@ class StoredPreviews:
         if revision != expected_revision:
             raise RevisionConflict("Preview revision changed")
         decode_preview_set(old)
+        previous = (revision, old)
+        expected = (revision + 1, payload)
         try:
-            committed = self._store.compare_exchange((revision, old), (revision + 1, payload))
+            committed = self._store.compare_exchange(previous, expected)
         except OSError:
             committed = None
         if committed is False:
             raise RevisionConflict("Preview revision changed")
         if committed is not True:
-            raise UnconfirmedWrite("Read preview state before another update")
+            raise UnconfirmedWrite(self._store, previous, expected)
         return PreviewSnapshot(revision + 1, entries)

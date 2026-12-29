@@ -4,7 +4,7 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from gideon.core.preview_repository import (
-    PreviewRepository, RevisionConflict, StoredPreviews, UnconfirmedWrite,
+    PreviewRepository, RevisionConflict, SlotState, StoredPreviews, UnconfirmedWrite,
 )
 from gideon.core.rule_preview import (
     PreviewEntry, ProcessStartedPreview, decode_preview, decode_preview_set,
@@ -328,10 +328,13 @@ def test_slot_fault_does_not_replay(slot, tmp_path, fault):
     repo = StoredPreviews(slot)
     before = repo.snapshot()
     slot.fault = fault
-    with pytest.raises(UnconfirmedWrite):
-        repo.replace(encode_preview_set(entries(2)), expected_revision=0)
+    with pytest.raises(UnconfirmedWrite) as error:
+        repo.replace(encode_preview_set(entries(2)) + b" ", expected_revision=0)
     assert slot.attempts == 1 and not (tmp_path / "stage").exists()
     after = StoredPreviews(slot).snapshot()
+    check = error.value.reconcile()
+    assert check.state is (SlotState.EXPECTED if fault == "ack" else SlotState.PREVIOUS)
+    assert check.snapshot == after and slot.attempts == 1
     if fault == "ack":
         assert after.revision == 1 and after.entries == entries(2)
         with pytest.raises(RevisionConflict):
@@ -381,3 +384,38 @@ def test_slot_two_clients_same_revision(slot, monkeypatch):
     assert StoredPreviews(slot).snapshot() == winner
     assert slot.read() == (1, encode_preview_set(winner.entries))
     assert slot.attempts == 1
+
+
+@pytest.mark.parametrize("observed", ["missing", "bad", "large", "conflict", "drift", "later", "old"])
+def test_explicit_reconciliation_never_replays_or_installs(observed):
+    from unittest.mock import Mock
+
+    old = encode_preview_set(entries(1))
+    new = encode_preview_set(entries(2))
+    live = PreviewRepository(old)
+    before = live.snapshot()
+    slot = Mock()
+    slot.read.return_value = (4, encode_preview_set(before.entries))
+    slot.compare_exchange.side_effect = OSError("lost ack")
+    repo = StoredPreviews(slot)
+    with pytest.raises(UnconfirmedWrite) as error:
+        repo.replace(new, expected_revision=4)
+    slot.read.assert_called_once_with()
+    if observed == "missing":
+        slot.read.side_effect = FileNotFoundError()
+        with pytest.raises(FileNotFoundError):
+            error.value.reconcile()
+    elif observed in ("bad", "large"):
+        slot.read.return_value = (5, b"{" if observed == "bad" else new.ljust(8193))
+        with pytest.raises(ValueError):
+            error.value.reconcile()
+    else:
+        slot.read.return_value = {
+            "conflict": (5, old), "drift": (5, new + b" "),
+            "later": (6, new), "old": (4, new),
+        }[observed]
+        result = error.value.reconcile()
+        assert result.state is SlotState.UNEXPECTED and result.snapshot is None
+    assert slot.read.call_count == 2
+    slot.compare_exchange.assert_called_once_with((4, old), (5, new))
+    assert live.snapshot() is before
