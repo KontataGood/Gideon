@@ -3,7 +3,9 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from gideon.core.preview_repository import PreviewRepository, RevisionConflict
+from gideon.core.preview_repository import (
+    PreviewRepository, RevisionConflict, StoredPreviews, UnconfirmedWrite,
+)
 from gideon.core.rule_preview import (
     PreviewEntry, ProcessStartedPreview, decode_preview, decode_preview_set,
     encode_preview, encode_preview_set, parse_process_started,
@@ -275,3 +277,107 @@ def test_repository_two_validated_writers_one_winner(monkeypatch):
     assert repo.snapshot() is results[winner]
     assert repo.snapshot().revision == 1
     assert repo.snapshot().entries == entries(winner + 2)
+
+
+
+@pytest.fixture
+def slot(tmp_path):
+    """Private synthetic directory, one shared lock. Not a production path policy."""
+    from threading import Lock
+
+    path = tmp_path / "slot"
+    stage = tmp_path / "stage"
+    path.write_bytes(b"0\n" + encode_preview_set(entries(1)))
+    lock = Lock()
+
+    class Slot:
+        fault = None
+        attempts = 0
+
+        def read(self):
+            revision, raw = path.read_bytes().split(b"\n", 1)
+            return int(revision), raw
+
+        def compare_exchange(self, expected, replacement):
+            with lock:
+                if self.read() != expected:
+                    return False
+                self.attempts += 1
+                revision, raw = replacement
+                stream = stage.open("xb")
+                try:
+                    with stream:
+                        stream.write(str(revision).encode() + b"\n")
+                        if self.fault == "partial":
+                            raise OSError("partial")
+                        stream.write(raw)
+                    if self.fault == "replace":
+                        raise OSError("replace")
+                    stage.replace(path)
+                    if self.fault == "ack":
+                        raise OSError("ack")
+                    return True
+                finally:
+                    stage.unlink(missing_ok=True)
+
+    return Slot()
+
+
+@pytest.mark.parametrize("fault", ["partial", "replace", "ack"])
+def test_slot_fault_does_not_replay(slot, tmp_path, fault):
+    repo = StoredPreviews(slot)
+    before = repo.snapshot()
+    slot.fault = fault
+    with pytest.raises(UnconfirmedWrite):
+        repo.replace(encode_preview_set(entries(2)), expected_revision=0)
+    assert slot.attempts == 1 and not (tmp_path / "stage").exists()
+    after = StoredPreviews(slot).snapshot()
+    if fault == "ack":
+        assert after.revision == 1 and after.entries == entries(2)
+        with pytest.raises(RevisionConflict):
+            repo.replace(encode_preview_set(entries(3)), expected_revision=0)
+        assert slot.attempts == 1
+    else:
+        assert after == before
+
+
+def test_slot_rejects_bad_candidate_and_corrupt_base(slot, tmp_path):
+    repo = StoredPreviews(slot)
+    before = slot.read()
+    for invalid in (b"{", b"x" * 8193, encode(json.loads(before[1]) | {"version": 2})):
+        with pytest.raises(ValueError):
+            repo.replace(invalid, expected_revision=0)
+        assert slot.read() == before
+    (tmp_path / "slot").write_bytes(b"0\n{")
+    with pytest.raises(ValueError):
+        repo.replace(before[1], expected_revision=0)
+    assert slot.attempts == 0
+
+
+def test_slot_two_clients_same_revision(slot, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    ready = Barrier(2, timeout=5)
+    commit = slot.compare_exchange
+
+    def synchronized(expected, replacement):
+        ready.wait()
+        return commit(expected, replacement)
+
+    monkeypatch.setattr(slot, "compare_exchange", synchronized)
+
+    def write(count):
+        try:
+            return StoredPreviews(slot).replace(encode_preview_set(entries(count)) + b" ",
+                                                expected_revision=0)
+        except RevisionConflict:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(write, (2, 3)))
+    assert results.count(None) == 1
+    winner = results[1 - results.index(None)]
+    assert StoredPreviews(slot).snapshot() == winner
+    assert slot.read() == (1, encode_preview_set(winner.entries))
+    assert slot.attempts == 1
