@@ -1,6 +1,8 @@
 """Opt-in synthetic boundary. The host owns one ingress and a dedicated local bus."""
 
+from contextlib import contextmanager
 from enum import Enum
+from typing import NamedTuple
 from threading import Lock
 from uuid import UUID
 
@@ -15,15 +17,27 @@ class ProcessSignal(Enum):
     PROCESS_STOPPED = "process_stopped"
 
 
+class Publication(Enum):
+    ACCEPTED = "accepted"
+    PUBLISHED = "published"
+    UNKNOWN = "unknown"
+
+
+class BridgeReceipt(NamedTuple):
+    receive_id: UUID
+    publication: Publication
+
+
 class IngressBridge:
     def __init__(self, ingress: EventIngress, bus: EventBus):
         self._ingress = ingress
         self._bus = bus
+        self._publisher = object()
         self._gate = Lock()
         self._active = self._closed = False
 
-    def forward(self, source: Source, key: Observation) -> UUID:
-        """Return the receipt ID only. A claimed delivery is never replayed."""
+    @contextmanager
+    def _operation(self):
         with self._gate:
             if self._closed:
                 raise Denied("closed")
@@ -31,7 +45,27 @@ class IngressBridge:
                 raise Denied("busy")
             self._active = True
         try:
-            status = self._ingress.deliver(source, key)
+            yield
+        finally:
+            with self._gate:
+                self._active = False
+
+    def receipt(self, source: Source, key: Observation) -> BridgeReceipt:
+        """Read a live admission without opening, claiming or publishing it."""
+        with self._operation():
+            status, record = self._ingress._delivery(source, key, accept=False)
+            if status.pending is not None:
+                state = Publication.ACCEPTED
+            elif record.publisher is self._publisher:
+                state = Publication.PUBLISHED
+            else:
+                state = Publication.UNKNOWN
+            return BridgeReceipt(status.receive_id, state)
+
+    def forward(self, source: Source, key: Observation) -> UUID:
+        """Return the receipt ID only. A claimed delivery is never replayed."""
+        with self._operation():
+            status, record = self._ingress._delivery(source, key, accept=True)
             if status.pending is not None:
                 snapshot = self._ingress.claim(status.pending)
                 event = Event(type=ProcessSignal[snapshot.kind], data={"process": snapshot.process})
@@ -40,10 +74,8 @@ class IngressBridge:
                         raise Denied("closed")
                     # Publication admitted. Stop cannot retract this listener snapshot.
                 self._bus.publish(event)
+                record.publisher = self._publisher
             return status.receive_id
-        finally:
-            with self._gate:
-                self._active = False
 
     def stop(self) -> bool:
         """Revoke this session. Retry stop after an admitted call unwinds."""
