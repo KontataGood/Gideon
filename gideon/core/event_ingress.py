@@ -58,6 +58,18 @@ class EventIngress:
         self._accepted: dict[Observation, _Admission] = {}
         self._gate = Lock()
         self._busy = self._closed = self._cleaned = False
+        self._bridge_bound = False
+
+    def _bind_bridge(self) -> None:
+        """Reserve the only publication route for the lifetime of this ingress."""
+        with self._gate:
+            if self._closed:
+                raise Denied("closed")
+            if self._bridge_bound:
+                raise Denied("bound")
+            if self._busy:
+                raise Denied("busy")
+            self._bridge_bound = True
 
     @contextmanager
     def _operation(self) -> Iterator[None]:

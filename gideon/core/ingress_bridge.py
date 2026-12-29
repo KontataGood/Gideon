@@ -35,6 +35,7 @@ class IngressBridge:
         self._publisher = object()
         self._gate = Lock()
         self._active = self._closed = False
+        ingress._bind_bridge()
 
     @contextmanager
     def _operation(self):
