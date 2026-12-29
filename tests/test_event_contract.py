@@ -12,6 +12,7 @@ import pytest
 
 from gideon.core.event import Event
 from gideon.core.event_bus import EventBus
+from gideon.core.ingress_bridge import IngressBridge, ProcessSignal
 
 
 class ProcessKind(Enum):
@@ -390,7 +391,8 @@ def test_snapshot_boundary_after_claim(backend, scenario):
     source = Source()
     ingress = EventIngress(source, backend[2], clock=lambda: 17, capacity=3, ttl_ns=5)
     local = EventBus()
-    kind = ProcessKind.PROCESS_STARTED
+    bridge = IngressBridge(ingress, local)
+    kind = ProcessSignal.PROCESS_STARTED
     calls = []
 
     def late(event):
@@ -406,11 +408,10 @@ def test_snapshot_boundary_after_claim(backend, scenario):
     def forward(name):
         incoming = scenario[1]
         incoming.data["process"] = name
-        ticket = ingress.receive(source, incoming.type,
-                                 getattr(incoming, "source", "ProcessWatcher"),
-                                 incoming.data)
-        snapshot = ingress.claim(ticket)
-        local.publish(Event(type=ProcessKind[snapshot.kind], data={"process": snapshot.process}))
+        key = ingress.prepare(source, incoming.type,
+                              getattr(incoming, "source", "ProcessWatcher"),
+                              incoming.data)
+        bridge.forward(source, key)
 
     local.subscribe(kind, install)
     local.subscribe(kind, next_listener)
@@ -421,4 +422,97 @@ def test_snapshot_boundary_after_claim(backend, scenario):
     local.unsubscribe_all(late)
     forward("C")
     assert calls == [("next", "A"), ("next", "B"), ("L", "B"), ("next", "C")]
-    assert ingress.stop()
+    assert bridge.stop()
+
+
+@pytest.fixture
+def bridge_host():
+    from gideon.core.event_ingress import EventIngress, Source
+
+    now = [10]
+    source = Source()
+    ingress = EventIngress(source, ProcessKind, clock=lambda: now[0], capacity=1, ttl_ns=5)
+    bus = EventBus()
+    bridge = IngressBridge(ingress, bus)
+    try:
+        yield bridge, ingress, source, bus, now
+    finally:
+        assert bridge.stop()
+
+
+def test_bridge_recovers_without_republishing(bridge_host):
+    from gideon.core.chain_retention import Denied
+    from gideon.core.event_ingress import Source
+
+    bridge, ingress, source, bus, now = bridge_host
+    seen = []
+    bus.subscribe(ProcessSignal.PROCESS_STOPPED, seen.append)
+    data = {"process": "demo"}
+    key = ingress.prepare(source, ProcessKind.PROCESS_STOPPED, "ProcessWatcher", data)
+    data["process"] = "changed"
+    with pytest.raises(Denied, match="source"):
+        bridge.forward(Source(), key)
+    assert not seen
+    receipt = ingress.deliver(source, key)  # acknowledgement lost before claim
+    assert bridge.forward(source, key) == receipt.receive_id
+    now[0] = 14
+    assert bridge.forward(source, key) == receipt.receive_id
+    extra = ingress.prepare(source, ProcessKind.PROCESS_STARTED, "ProcessWatcher", data)
+    with pytest.raises(Denied, match="full"):
+        bridge.forward(source, extra)
+    now[0] = 15
+    with pytest.raises(Denied, match="inactive"):
+        bridge.forward(source, key)
+    assert [event.data for event in seen] == [{"process": "demo"}]
+
+
+def test_bridge_listener_failure_is_terminal(bridge_host):
+    from gideon.core.chain_retention import Denied
+
+    bridge, ingress, source, bus, _ = bridge_host
+    key = ingress.prepare(source, ProcessKind.PROCESS_STARTED, "ProcessWatcher", {"process": "a"})
+    calls = []
+
+    def fail(event):
+        calls.append(event)
+        with pytest.raises(Denied, match="busy"):
+            bridge.forward(source, key)
+        raise RuntimeError("listener")
+
+    bus.subscribe_all(fail)
+    bus.subscribe_all(calls.append)
+    with pytest.raises(RuntimeError, match="listener"):
+        bridge.forward(source, key)
+    assert isinstance(bridge.forward(source, key), UUID)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("before", [True, False])
+def test_bridge_revoke_at_claim_or_in_listener(bridge_host, before, monkeypatch):
+    from gideon.core.chain_retention import Denied
+
+    bridge, ingress, source, bus, _ = bridge_host
+    key = ingress.prepare(source, ProcessKind.PROCESS_STARTED, "ProcessWatcher", {"process": "a"})
+    claim = ingress.claim
+    calls = []
+
+    def revoke(ticket):
+        snapshot = claim(ticket)
+        assert bridge.stop() is False
+        return snapshot
+
+    def listener(event):
+        calls.append(event)
+        assert bridge.stop() is False
+
+    bus.subscribe_all(listener)
+    if before:
+        monkeypatch.setattr(ingress, "claim", revoke)
+        with pytest.raises(Denied, match="closed"):
+            bridge.forward(source, key)
+    else:
+        bridge.forward(source, key)
+    assert bridge.stop()
+    with pytest.raises(Denied, match="closed"):
+        bridge.forward(source, key)
+    assert len(calls) == int(not before)
