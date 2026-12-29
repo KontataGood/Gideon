@@ -382,3 +382,43 @@ def test_local_ingress_with_pinned_event_types(backend, scenario):
         assert snapshot.kind == event.type.name
         assert snapshot.process == event.data["process"]
         assert snapshot.received_ns == 17
+
+
+def test_snapshot_boundary_after_claim(backend, scenario):
+    from gideon.core.event_ingress import EventIngress, Source
+
+    source = Source()
+    ingress = EventIngress(source, backend[2], clock=lambda: 17, capacity=3, ttl_ns=5)
+    local = EventBus()
+    kind = ProcessKind.PROCESS_STARTED
+    calls = []
+
+    def late(event):
+        calls.append(("L", event.data["process"]))
+
+    def install(event):
+        local.unsubscribe(kind, install)
+        local.subscribe_all(late)
+
+    def next_listener(event):
+        calls.append(("next", event.data["process"]))
+
+    def forward(name):
+        incoming = scenario[1]
+        incoming.data["process"] = name
+        ticket = ingress.receive(source, incoming.type,
+                                 getattr(incoming, "source", "ProcessWatcher"),
+                                 incoming.data)
+        snapshot = ingress.claim(ticket)
+        local.publish(Event(type=ProcessKind[snapshot.kind], data={"process": snapshot.process}))
+
+    local.subscribe(kind, install)
+    local.subscribe(kind, next_listener)
+    forward("A")
+    assert calls == [("next", "A")]
+    forward("B")
+    assert calls == [("next", "A"), ("next", "B"), ("L", "B")]
+    local.unsubscribe_all(late)
+    forward("C")
+    assert calls == [("next", "A"), ("next", "B"), ("L", "B"), ("next", "C")]
+    assert ingress.stop()
