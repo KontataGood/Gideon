@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from enum import Enum
 from threading import Lock
 from typing import NamedTuple
@@ -28,6 +29,13 @@ class DeliveryStatus(NamedTuple):
     pending: Receipt | None  # None means already claimed, not executed.
 
 
+@dataclass
+class _Admission:
+    ticket: Receipt
+    received_ns: int
+    publisher: object | None = None
+
+
 class Envelope(NamedTuple):
     receive_id: UUID
     correlation_id: UUID
@@ -47,7 +55,7 @@ class EventIngress:
         self._window = ChainWindow(clock=clock, capacity=capacity, ttl_ns=ttl_ns)
         self._pending: dict[UUID, tuple[Receipt, Envelope]] = {}
         self._staged: tuple[Observation, Enum, str] | None = None
-        self._accepted: dict[Observation, tuple[Receipt, int]] = {}
+        self._accepted: dict[Observation, _Admission] = {}
         self._gate = Lock()
         self._busy = self._closed = self._cleaned = False
 
@@ -85,8 +93,8 @@ class EventIngress:
         retained = self._window.retained_roots()
         for uid in self._pending.keys() - retained:
             del self._pending[uid]
-        for key, (ticket, _) in tuple(self._accepted.items()):
-            if ticket.root_id not in retained:
+        for key, record in tuple(self._accepted.items()):
+            if record.ticket.root_id not in retained:
                 del self._accepted[key]
 
     def receive(self, source: Source, kind: Enum, label: str, data: dict) -> Receipt:
@@ -104,15 +112,20 @@ class EventIngress:
 
     def deliver(self, source: Source, key: Observation) -> DeliveryStatus:
         """Accept the staged observation once or recover its live status."""
+        return self._delivery(source, key, accept=True)[0]
+
+    def _delivery(self, source: Source, key: Observation, *,
+                  accept: bool) -> tuple[DeliveryStatus, _Admission]:
         with self._operation():
             if source is not self._source or type(key) is not Observation:
                 raise Denied("source")
-            if self._staged is not None and self._staged[0] is key:
+            if accept and self._staged is not None and self._staged[0] is key:
                 _, kind, name = self._staged
                 self._staged = None
                 try:
                     ticket, now = self._open(kind, name)
-                    self._accepted[key] = ticket, now
+                    record = _Admission(ticket, now)
+                    self._accepted[key] = record
                 except Denied:
                     raise
                 except BaseException:
@@ -122,13 +135,13 @@ class EventIngress:
                 record = self._accepted.get(key)
                 if record is None:
                     raise Denied("inactive")
-                ticket, now = record
+                ticket, now = record.ticket, record.received_ns
                 try:
                     self._window.check(ticket)
                 finally:
                     self._prune()
             pending = ticket if ticket.event_id in self._pending else None
-            return DeliveryStatus(ticket.event_id, now, pending)
+            return DeliveryStatus(ticket.event_id, now, pending), record
 
     def _validate(self, source: Source, kind: Enum, label: str, data: dict) -> str:
         if source is not self._source or type(label) is not str or label != "ProcessWatcher":

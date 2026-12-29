@@ -12,7 +12,7 @@ import pytest
 
 from gideon.core.event import Event
 from gideon.core.event_bus import EventBus
-from gideon.core.ingress_bridge import IngressBridge, ProcessSignal
+from gideon.core.ingress_bridge import BridgeReceipt, IngressBridge, ProcessSignal, Publication
 
 
 class ProcessKind(Enum):
@@ -454,13 +454,20 @@ def test_bridge_recovers_without_republishing(bridge_host):
         bridge.forward(Source(), key)
     assert not seen
     receipt = ingress.deliver(source, key)  # acknowledgement lost before claim
+    assert bridge.receipt(source, key) == BridgeReceipt(receipt.receive_id, Publication.ACCEPTED)
+    assert not seen
     assert bridge.forward(source, key) == receipt.receive_id
     now[0] = 14
+    assert bridge.receipt(source, key) == BridgeReceipt(receipt.receive_id, Publication.PUBLISHED)
+    with pytest.raises(Denied, match="source"):
+        bridge.receipt(Source(), key)
     assert bridge.forward(source, key) == receipt.receive_id
     extra = ingress.prepare(source, ProcessKind.PROCESS_STARTED, "ProcessWatcher", data)
     with pytest.raises(Denied, match="full"):
         bridge.forward(source, extra)
     now[0] = 15
+    with pytest.raises(Denied, match="inactive"):
+        bridge.receipt(source, key)
     with pytest.raises(Denied, match="inactive"):
         bridge.forward(source, key)
     assert [event.data for event in seen] == [{"process": "demo"}]
@@ -489,6 +496,7 @@ def test_bridge_listener_failure_is_terminal(bridge_host, monkeypatch):
         bridge.forward(source, key)
     recovered = bridge.forward(source, key)
     assert isinstance(recovered, UUID) and bridge.forward(source, key) == recovered
+    assert bridge.receipt(source, key) == BridgeReceipt(recovered, Publication.UNKNOWN)
     claim.assert_called_once()
     assert len(calls) == 1
 
@@ -592,6 +600,8 @@ def test_bridge_stop_during_forward(bridge_host, monkeypatch, phase):
 
     assert bridge.stop() is True
     with pytest.raises(Denied, match="closed"):
+        bridge.receipt(source, key)
+    with pytest.raises(Denied, match="closed"):
         bridge.forward(source, key)
     with pytest.raises(Denied, match="closed"):
         ingress.prepare(source, ProcessKind.PROCESS_STARTED, "ProcessWatcher", {"process": "b"})
@@ -602,3 +612,30 @@ def test_bridge_stop_during_forward(bridge_host, monkeypatch, phase):
     else:
         expected = ["claimed", "published", "listener"]
         assert trace == (expected if phase == "error" else expected + ["next"])
+
+
+def test_bridge_receipt_never_admits_or_replays_a_claim(bridge_host):
+    from gideon.core.chain_retention import Denied
+
+    bridge, ingress, source, bus, _ = bridge_host
+    seen = []
+    bus.subscribe_all(seen.append)
+    key = ingress.prepare(source, ProcessKind.PROCESS_STARTED, "ProcessWatcher", {"process": "a"})
+    with pytest.raises(Denied, match="inactive"):
+        bridge.receipt(source, key)
+    assert ingress.take() is None
+    status = ingress.deliver(source, key)
+    ingress.claim(status.pending)
+    assert bridge.receipt(source, key) == BridgeReceipt(status.receive_id, Publication.UNKNOWN)
+    assert bridge.forward(source, key) == status.receive_id
+    assert not seen
+
+
+def test_bridge_publication_with_no_listeners_is_local(bridge_host):
+    bridge, ingress, source, _, _ = bridge_host
+    key = ingress.prepare(source, ProcessKind.PROCESS_STARTED, "ProcessWatcher", {"process": "a"})
+    bridge.forward(source, key)  # lost response
+    receipt = bridge.receipt(source, key)
+    assert receipt.publication is Publication.PUBLISHED
+    other = IngressBridge(ingress, EventBus())
+    assert other.receipt(source, key) == BridgeReceipt(receipt.receive_id, Publication.UNKNOWN)
