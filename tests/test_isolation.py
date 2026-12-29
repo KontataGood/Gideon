@@ -872,6 +872,59 @@ def test_sdk_hold_requires_explicit_offline_mode(monkeypatch, options):
     dispatch.assert_not_called()
 
 
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
+@pytest.mark.parametrize("cancel", [False, True])
+def test_strict_host_native_echo(tracked, monkeypatch, cancel):
+    from threading import Event
+    from gideon.core import assistant
+    from tests.test_assistant import FakePlatform
+
+    _, children, _ = tracked
+    entered, release = Event(), Event()
+    wait, finish = isolation._wait, isolation._finish
+    completed, exits = [], []
+
+    def after_dispatch(child, seconds):
+        if child.stdin.closed and not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return wait(child, seconds)
+
+    def observe_exit(child):
+        status = finish(child)
+        completed.append((child, child.poll()))
+        return status
+
+    monkeypatch.setattr(isolation, "_wait", after_dispatch)
+    monkeypatch.setattr(isolation, "_finish", observe_exit)
+    monkeypatch.setattr(assistant.PlatformFactory, "create", FakePlatform)
+    monkeypatch.setattr(assistant, "load_system_prompt", lambda: "offline")
+    config = {"ai.strict_shutdown": True, "ai.provider": "synthetic", "ai.model": "echo"}
+    app = assistant.Gideon(config=config, queued=True)
+    app.start()
+    try:
+        app.register_cleanup(lambda: exits.append(tuple(completed)))
+        ticket = app.submit("offline", timeout=8)
+        assert entered.wait(4)
+        if cancel:
+            assert app.cancel(ticket.request_id)
+            assert app.stop(timeout=0) is False
+            assert not exits
+        release.set()
+        reply, outcome = ticket.result(timeout=5)
+        assert (reply, outcome.reason) == ((None, "cancelled") if cancel else ("ok", "ok"))
+        assert app.stop(timeout=3)
+    finally:
+        release.set()
+        assert app.stop(timeout=5)
+    child = children[ticket.request_id]
+    assert child.poll() is not None
+    assert completed == [(child, child.poll())]
+    assert exits == [tuple(completed)]
+    assert child.stdin.closed and child.stdout.closed
+    assert not isolation.cleanup_pending(ticket.request_id)
+
+
 def _offline_host(monkeypatch, *, hold, admit=None):
     from gideon.ai import ollama_client
     from gideon.core import assistant

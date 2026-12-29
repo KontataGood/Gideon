@@ -126,22 +126,19 @@
 | Запуск и очистка | test_lifecycle.py — test_transition_has_one_owner. test_request_queue.py — test_queued_start_rollback. test_runtime_safety.py — test_cleanup_is_independent_and_once_per_shutdown | Откат и однократная очистка проверены. При незавершённом вызове требуется повторная проверка stop |
 | Конфигурация и диагностика | test_runtime_settings.py — test_explicit_control_cannot_extend_configured_deadline. test_runtime_safety.py — test_failure_has_no_traceback_or_raw_values | Проверены ограничение срока и штатная диагностика. Внешние обработчики за пределами проверки |
 | Очередь и async | test_request_queue.py — test_busy_overflow_cancel_pending_and_reuse, test_async_cancel_by_ticket_preserves_neighbor_and_worker и test_composed_ollama_sdk_shutdown | Отмена изолирована, закрытие SDK проверено на MockTransport. Блокирующий sync может удерживать остановку |
-| Строгий допуск | test_transport_shutdown.py — test_strict_guard_single_dispatch, test_strict_host_shutdown и test_legacy_stays_incomplete_until_sdk_returns | Успех, отказ и отмена через фабрику проверены с двойником supervisor. Штатные SDK не допущены |
+| Строгий допуск | test_transport_shutdown.py — test_strict_guard_single_dispatch, test_strict_host_shutdown и test_legacy_stays_incomplete_until_sdk_returns | Двойник проверяет отказ без переключения транспорта. Штатные SDK не допущены |
+| Строгий echo через Gideon.submit | test_isolation.py — test_strict_host_native_echo | Реальный синтетический процесс, один ответ или отмена после отправки, подтверждённый выход до очистки хоста. Удерживается чтение ответа. Отмена не доказывает прерывание уже выполненного вычисления |
 | Изоляция | test_isolation.py — test_isolated_host_shutdown и test_isolated_host_quarantine | Отдельный стенд с собственным worker и перехваченным HTTP. Карантин проверен на двойнике. Это не гарантия выхода любого процесса |
 | Разрешения | test_permission_execution.py — test_model_cannot_borrow_direct_or_create_grants и test_revoke_during_batch | Проверены разделение полномочий и отзыв. До реальных эффектов нужны доверенный канал и подтверждение идентичности нативных ресурсов |
 
 ### Ближайшие проверки
 
-1. В облачном CI соединить строгую конфигурацию Gideon с настоящим
-   защищённым синтетическим echo без замены queued_synthetic. Через submit
-   проверить один запуск, ответ и подтверждённый выход до очистки на обеих ОС.
-   Использовать отслеживание и резервную очистку только своих детей из test_isolation.
-2. До интеграции шин согласовать поведение общей подписки, добавленной
+До интеграции шин согласовать поведение общей подписки, добавленной
    адресным обработчиком во время публикации. Зафиксировать выбранный
    порядок на двух последовательных синтетических публикациях с отпиской
    между ними. Сейчас test_global_subscription_added_during_targeted_delivery
    фиксирует различие. Решение не требует запуска наблюдателя.
 
-Ни одна из этих проверок не разрешает реальный пилот. Для него действуют
+Проверка не разрешает реальный пилот. Для него действуют
 отдельные условия [протокола](OLLAMA_PILOT.md). Устойчивое хранение
 идентификаторов между сеансами требует отдельного решения.
