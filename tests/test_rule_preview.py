@@ -3,6 +3,7 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
+from gideon.core.preview_repository import PreviewRepository, RevisionConflict
 from gideon.core.rule_preview import (
     PreviewEntry, ProcessStartedPreview, decode_preview, decode_preview_set,
     encode_preview, encode_preview_set, parse_process_started,
@@ -199,3 +200,78 @@ def test_set_requires_unique_literal_ids(bad_id):
     document["rules"][1]["id"] = bad_id
     with pytest.raises(ValueError):
         decode_preview_set(encode(document))
+
+
+def test_repository_keeps_immutable_history_for_readers():
+    with pytest.raises(ValueError):
+        PreviewRepository(b"{}")
+    repo = PreviewRepository(encode_preview_set(entries(1)))
+    original = repo.snapshot()
+    assert original.revision == 0
+    updated = repo.replace(encode_preview_set(entries(2)), expected_revision=0)
+    assert updated is repo.snapshot()
+    assert updated.revision == 1 and updated.entries == entries(2)
+    assert original.entries == entries(1)
+    with pytest.raises(AttributeError):
+        updated.revision = 0
+    with pytest.raises(FrozenInstanceError):
+        updated.entries[0].preview.enabled = True
+    with pytest.raises(RevisionConflict):
+        repo.replace(encode_preview_set(original.entries), expected_revision=0)
+    assert repo.snapshot() is updated
+
+
+def test_repository_invalid_replacement_preserves_snapshot():
+    raw = encode_preview_set(entries(2))
+    repo = PreviewRepository(raw)
+    original = repo.snapshot()
+    bad_last = json.loads(raw)
+    bad_last["rules"][-1]["preview"]["actions"] = []
+    for invalid in (raw[:-1], raw.ljust(8193), encode(json.loads(raw) | {"version": 2}),
+                    encode(bad_last)):
+        with pytest.raises(ValueError):
+            repo.replace(invalid, expected_revision=0)
+        assert repo.snapshot() is original
+    for invalid_revision in (False, 0.0, -1, None):
+        with pytest.raises(ValueError):
+            repo.replace(raw, expected_revision=invalid_revision)
+        assert repo.snapshot() is original
+    assert repo.replace(raw, expected_revision=0).revision == 1
+
+
+def test_repository_two_validated_writers_one_winner(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from gideon.core import preview_repository
+
+    repo = PreviewRepository(encode_preview_set(entries(1)))
+    original = repo.snapshot()
+    validated = Barrier(3, timeout=5)
+    commit = Barrier(3, timeout=5)
+
+    def decode(raw):
+        result = decode_preview_set(raw)
+        validated.wait()
+        commit.wait()
+        return result
+
+    monkeypatch.setattr(preview_repository, "decode_preview_set", decode)
+
+    def write(count):
+        try:
+            return repo.replace(encode_preview_set(entries(count)), expected_revision=original.revision)
+        except RevisionConflict:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writers = [pool.submit(write, count) for count in (2, 3)]
+        validated.wait()
+        assert repo.snapshot() is original
+        commit.wait()
+        results = [writer.result(timeout=5) for writer in writers]
+
+    assert results.count(None) == 1
+    winner = 1 - results.index(None)
+    assert repo.snapshot() is results[winner]
+    assert repo.snapshot().revision == 1
+    assert repo.snapshot().entries == entries(winner + 2)
