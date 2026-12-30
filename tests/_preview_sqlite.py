@@ -13,20 +13,50 @@ class SQLiteSlot:
         decode_preview_set(raw)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            if self.db.execute("PRAGMA main.user_version").fetchone() != (0,):
+                raise ValueError("Already versioned")
             self.db.execute("""
-                CREATE TABLE preview (
+                CREATE TABLE main.preview (
                     slot INTEGER PRIMARY KEY CHECK (slot = 1),
                     revision INTEGER NOT NULL CHECK (typeof(revision) = 'integer' AND revision >= 0),
                     payload BLOB NOT NULL CHECK (typeof(payload) = 'blob' AND length(payload) <= 8192)
                 )
             """)
-            self.db.execute("INSERT INTO preview VALUES (1, 0, ?)", (raw,))
+            self.db.execute("INSERT INTO main.preview VALUES (1, 0, ?)", (raw,))
+            self.db.execute("PRAGMA main.user_version = 1")
 
     def read(self) -> tuple[int, bytes]:
-        row = self.db.execute("SELECT revision, payload FROM preview WHERE slot = 1").fetchone()
-        if row is None:
+        if self.db.in_transaction:
+            return self._read_current()
+        self.db.execute("BEGIN")
+        try:
+            return self._read_current()
+        finally:
+            self.db.rollback()
+
+    def _read_current(self) -> tuple[int, bytes]:
+        if self.db.execute("PRAGMA main.user_version").fetchone() != (1,):
+            raise ValueError("Unsupported preview schema")
+        if self.db.execute(
+            "SELECT type FROM main.sqlite_schema WHERE name = 'preview'"
+        ).fetchone() != ("table",):
+            raise ValueError("Missing preview table")
+        # Bound metadata even if the fixture has lost its constraints.
+        rows = self.db.execute("""
+            SELECT CASE WHEN typeof(slot) = 'integer' AND slot = 1
+                         AND typeof(revision) = 'integer' AND revision >= 0
+                        THEN revision END,
+                   CASE WHEN typeof(payload) = 'blob' THEN length(payload) END
+            FROM main.preview LIMIT 2
+        """).fetchall()
+        if not rows:
             raise FileNotFoundError("Missing preview slot")
-        return row
+        revision, size = rows[0]
+        if len(rows) != 1 or revision is None or size is None or not 1 <= size <= 8192:
+            raise ValueError("Invalid preview slot")
+        raw, = self.db.execute("SELECT payload FROM main.preview LIMIT 1").fetchone()
+        decode_preview_set(raw)
+        return revision, raw
 
     def compare_exchange(self, expected, replacement) -> bool:
         old, before = expected
@@ -39,8 +69,9 @@ class SQLiteSlot:
         try:
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
+                self._read_current()
                 changed = self.db.execute(
-                    "UPDATE preview SET revision = ?, payload = ? "
+                    "UPDATE main.preview SET revision = ?, payload = ? "
                     "WHERE slot = 1 AND revision = ? AND payload = ?",
                     (new, after, old, before),
                 ).rowcount

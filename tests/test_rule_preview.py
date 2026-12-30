@@ -718,3 +718,54 @@ def test_sqlite_spawn_transaction_boundary(tmp_path, commit):
         slot = SQLiteSlot(db)
         assert slot.read() == ((1, new) if commit else (0, old))
         assert StoredPreviews(slot).snapshot().entries == entries(2 if commit else 1)
+
+
+@pytest.mark.parametrize("fault", [
+    "missing", "missing_table", "view", "duplicate", "extra", "wrong_slot", "unversioned", "future",
+    "fraction", "negative", "text_revision", "null_revision", "text_payload",
+    "oversize", "bad_json",
+])
+def test_sqlite_refuses_invalid_slot_before_read_or_cas(fault):
+    import sqlite3
+    from contextlib import closing
+    from tests._preview_sqlite import SQLiteSlot
+
+    raw = encode_preview_set(entries(1))
+    with closing(sqlite3.connect(":memory:")) as db:
+        # Deliberately omit constraints and affinities to model invalid stored values.
+        db.execute("CREATE TABLE preview(slot, revision, payload)")
+        db.execute("PRAGMA user_version = 1")
+        with db:
+            if fault == "future":
+                db.execute("PRAGMA user_version = 2")
+            if fault == "unversioned":
+                db.execute("PRAGMA user_version = 0")
+            revision = {"fraction": 0.5, "negative": -1, "text_revision": "0",
+                        "null_revision": None}.get(fault, 0)
+            payload = {"text_payload": raw.decode(), "bad_json": b"{"}.get(fault, raw)
+            if fault == "oversize":
+                db.execute("INSERT INTO preview VALUES (1, 0, zeroblob(8193))")
+            elif fault != "missing":
+                db.execute("INSERT INTO preview VALUES (?, ?, ?)",
+                           (2 if fault == "wrong_slot" else 1, revision, payload))
+            if fault in ("duplicate", "extra"):
+                db.execute("INSERT INTO preview VALUES (?, 0, ?)",
+                           (1 if fault == "duplicate" else 2, raw))
+
+        if fault in ("missing_table", "view"):
+            db.execute("ALTER TABLE preview RENAME TO other")
+            if fault == "view":
+                db.execute("CREATE VIEW preview AS SELECT * FROM other")
+        slot = SQLiteSlot(db)
+        changes = db.total_changes
+        statements = []
+        db.set_trace_callback(statements.append)
+        error = FileNotFoundError if fault == "missing" else ValueError
+        with pytest.raises(error):
+            StoredPreviews(slot).snapshot()
+        with pytest.raises(error):
+            slot.compare_exchange((0, raw), (1, encode_preview_set(entries(2))))
+        assert db.total_changes == changes and not db.in_transaction
+        assert not any(sql.startswith("UPDATE") for sql in statements)
+        reads = [sql for sql in statements if sql.startswith("SELECT payload")]
+        assert len(reads) == (2 if fault == "bad_json" else 0)
