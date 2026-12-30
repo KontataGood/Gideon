@@ -311,6 +311,8 @@ def slot(tmp_path):
                 if self.read() != expected:
                     return False
                 self.attempts += 1
+                if memory is None:
+                    self.require_clean_stage()
                 revision, raw = replacement
                 stream = stage.open("xb")
                 try:
@@ -1170,42 +1172,8 @@ def test_pinned_preview_directory(tmp_path, case):
 
 @pytest.fixture
 def windows_pin():
-    import ctypes as c
-    from ctypes import wintypes as w
-    from contextlib import contextmanager
-
-    kernel = c.WinDLL("kernel32", use_last_error=True)
-    create = kernel.CreateFileW
-    create.argtypes = (w.LPCWSTR, w.DWORD, w.DWORD, c.c_void_p, w.DWORD, w.DWORD, w.HANDLE)
-    create.restype = w.HANDLE
-    info = kernel.GetFileInformationByHandleEx
-    info.argtypes = (w.HANDLE, c.c_int, c.c_void_p, w.DWORD)
-    info.restype = w.BOOL
-    close = kernel.CloseHandle
-    close.argtypes = (w.HANDLE,)
-    close.restype = w.BOOL
-
-    @contextmanager
-    def pin(path, directory, share=1):
-        # GENERIC_READ, default FILE_SHARE_READ, OPEN_EXISTING, OPEN_REPARSE_POINT.
-        flags = 0x00200000 | (0x02000000 if directory else 0)  # BACKUP_SEMANTICS
-        handle = create(str(path), 0x80000000, share, None, 3, flags, None)
-        if handle == w.HANDLE(-1).value:
-            raise c.WinError(c.get_last_error())
-        try:
-            attributes = (w.DWORD * 2)()  # FileAttributeTagInfo
-            if not info(handle, 9, attributes, c.sizeof(attributes)):
-                raise c.WinError(c.get_last_error())
-            if attributes[0] & 0x400:
-                raise ValueError("Reparse point")
-            if bool(attributes[0] & 0x10) != directory:
-                raise ValueError("Unexpected object")
-            yield
-        finally:
-            if not close(handle):
-                raise c.WinError(c.get_last_error())
-
-    return pin
+    from tests._preview_location import make_windows_pin
+    return make_windows_pin()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Win32 handle experiment only")
@@ -1739,3 +1707,53 @@ def test_windows_cooperative_replace(tmp_path, windows_pin, capsys, case):
         assert marker.read_bytes() == b"untouched"
     with capsys.disabled():
         print(f"\nCooperativeWin {case} checked", flush=True)
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native fixture lock")
+@pytest.mark.parametrize("cut", ["before", "after"])
+def test_json_owner_exit_at_replace(tmp_path, cut, capsys):
+    import multiprocessing
+    from tests._preview_location import exit_at_replace, lock_identity, owned_slot
+
+    root = tmp_path / "owned" / "slot"
+    root.mkdir(parents=True, mode=0o700)
+    info = root.lstat()
+    with (root / "preview.lock").open("xb") as stream:
+        stream.write(b"L")
+        identity = lock_identity(stream)
+    old, new = encode_preview_set(entries(1)), encode_preview_set(entries(2))
+    (root / "preview.bin").write_bytes(bytes(8) + old)
+    args = root, (info.st_dev, info.st_ino), identity, None
+    worker = multiprocessing.get_context("spawn").Process(
+        target=exit_at_replace, args=(args, new, cut))
+    worker.start()
+    try:
+        worker.join(10)
+        assert worker.exitcode == 23
+    finally:
+        if worker.is_alive():
+            worker.terminate()
+            worker.join(2)
+        if worker.is_alive():
+            worker.kill()
+            worker.join(2)
+        assert not worker.is_alive()
+        worker.close()
+
+    # Identical exit codes carry no commit information. Reconcile by reading only.
+    with owned_slot(*args) as successor:
+        state = UnconfirmedWrite(successor, (0, old), (1, new)).reconcile()
+        if cut == "before":
+            assert state.state is SlotState.PREVIOUS
+            candidate = root / "pending.bin"
+            original = candidate.lstat()
+            with pytest.raises(FileExistsError):
+                successor.require_clean_stage()
+            assert candidate.lstat() == original
+            assert successor.read() == (0, old)
+        else:
+            assert state.state is SlotState.EXPECTED
+            successor.require_clean_stage()
+            assert successor.read() == (1, new)
+    with capsys.disabled():
+        print(f"\nOwnerExit {cut} reconciled={state.state.value}", flush=True)
