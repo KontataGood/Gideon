@@ -605,3 +605,87 @@ def test_family_bridge_revocation_drops_child_before_root_publish(family, monkey
     with pytest.raises(Denied, match="closed"):
         ingress.claim(pending)
     assert not seen
+
+
+def test_bridge_child_original_route_and_lost_reply(family):
+    from gideon.core.event_bus import EventBus
+    from gideon.core.ingress_bridge import BridgeReceipt, IngressBridge, Publication
+
+    ingress, source, root, child = family
+    bus, seen = EventBus(), []
+    bus.subscribe_all(lambda event: seen.append(event.data["process"]))
+    bridge = IngressBridge(ingress, bus)
+    key, parent = root()
+    other_key, other = root()
+    bridge.forward(source, key)
+    bridge.forward(source, other_key)
+    first = child(key, parent, "first")
+    with pytest.raises(Denied, match="bound"):
+        IngressBridge(ingress, EventBus())
+    for args in [(Source(), key, parent, first), (source, other_key, parent, first),
+                 (source, key, other, first), (source, key, replace(parent), first),
+                 (source, key, parent, replace(first))]:
+        with pytest.raises(Denied):
+            bridge.forward_child(*args)
+    bridge.forward_child(source, key, parent, first)  # acknowledgement lost
+    assert bridge.forward_child(source, key, parent, first) == BridgeReceipt(
+        first.event_id, Publication.PUBLISHED)
+    leaf = child(key, first, "leaf")
+    with pytest.raises(Denied, match="cause"):
+        bridge.forward_child(source, key, parent, leaf)
+    assert bridge.forward_child(source, key, first, leaf).publication is Publication.PUBLISHED
+    assert seen == ["demo", "demo", "first", "leaf"]
+    assert ingress.take() is None
+
+
+@pytest.mark.parametrize("external", [True, False])
+def test_child_unknown_cannot_publish_next_generation(family, external):
+    from gideon.core.event_bus import EventBus
+    from gideon.core.ingress_bridge import IngressBridge, Publication
+
+    ingress, source, root, child = family
+    bus, calls = EventBus(), []
+    bridge = IngressBridge(ingress, bus)
+    key, parent = root()
+    bridge.forward(source, key)
+    first = child(key, parent, "first")
+
+    def fail(event):
+        calls.append(event)
+        raise RuntimeError("listener")
+
+    bus.subscribe_all(fail)
+    if external:
+        ingress.claim(first)
+    else:
+        with pytest.raises(RuntimeError, match="listener"):
+            bridge.forward_child(source, key, parent, first)
+    assert bridge.forward_child(source, key, parent, first).publication is Publication.UNKNOWN
+    leaf = child(key, first, "leaf")
+    with pytest.raises(Denied, match="unpublished parent"):
+        bridge.forward_child(source, key, first, leaf)
+    assert len(calls) == int(not external)
+
+
+def test_stop_after_child_claim_prevents_publish_and_next_child(family, monkeypatch):
+    from gideon.core.event_bus import EventBus
+    from gideon.core.ingress_bridge import IngressBridge
+
+    ingress, source, root, child = family
+    bus, seen = EventBus(), []
+    bridge = IngressBridge(ingress, bus)
+    key, parent = root()
+    bridge.forward(source, key)
+    bus.subscribe_all(seen.append)
+    first = child(key, parent, "first")
+    with paused_after(monkeypatch, ingress, "claim",
+                      lambda: bridge.forward_child(source, key, parent, first)) as active:
+        assert bridge.stop() is False
+    with pytest.raises(Denied, match="closed"):
+        active.result(timeout=2)
+    assert bridge.stop()
+    with pytest.raises(Denied, match="closed"):
+        child(key, first, "leaf")
+    with pytest.raises(Denied, match="closed"):
+        bridge.forward_child(source, key, parent, first)
+    assert not seen

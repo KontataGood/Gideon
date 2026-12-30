@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from threading import Lock
 from typing import NamedTuple
@@ -35,6 +35,7 @@ class _Admission:
     received_ns: int
     lineage: dict[UUID, tuple[str, str, int]] | None = None
     publisher: object | None = None
+    published_children: set[UUID] = field(default_factory=set)
 
 
 class Envelope(NamedTuple):
@@ -219,6 +220,18 @@ class EventIngress:
                 ticket.event_id, ticket.root_id, now, kind.name, name,
             )
             return ticket
+
+    def _child_pending(self, record: _Admission, parent: Receipt, child: Receipt) -> bool:
+        with self._operation():
+            try:
+                self._window.check(parent)
+                self._window.check(child)
+            finally:
+                self._prune()
+            if (record.lineage is None or parent.root_id != record.ticket.root_id
+                    or child.root_id != parent.root_id or child.cause_id != parent.event_id):
+                raise Denied("cause")
+            return child.event_id in self._pending
 
     def claim(self, ticket: Receipt) -> Envelope:
         """Return the frozen snapshot only on the first live delivery attempt."""
