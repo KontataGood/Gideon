@@ -34,3 +34,37 @@ def new_preflight(tmp_path):
         return Location.UNVERIFIED
 
     return inspect
+
+
+def lock_identity(stream):
+    from os import fstat
+
+    info = fstat(stream.fileno())
+    if not stat.S_ISREG(info.st_mode) or not info.st_ino or info.st_nlink != 1:
+        raise ValueError("Invalid lock object")
+    return info.st_dev, info.st_ino
+
+
+def acquire_once(stream, expected):
+    """One attempt on an existing fixture file. Keep the stream open while owning it."""
+    import sys
+
+    if lock_identity(stream) != expected:
+        raise ValueError("Changed lock object")
+    if sys.platform == "win32":
+        import msvcrt
+        stream.seek(0)
+        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+    elif sys.platform == "linux":
+        import fcntl
+        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    else:
+        raise RuntimeError("Unsupported lock fixture")
+
+
+def hold_preview_lock(root, expected, channel):
+    with channel, (root / "preview.lock").open("r+b", buffering=0) as stream:
+        acquire_once(stream, expected)
+        channel.send_bytes(b"held")
+        if not channel.poll(15) or channel.recv_bytes(8) != b"close":
+            raise RuntimeError("Fixture control lost")
