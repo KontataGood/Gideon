@@ -1755,3 +1755,47 @@ def test_json_owner_exit_at_replace(tmp_path, cut, capsys):
             assert successor.read() == (1, new)
     with capsys.disabled():
         print(f"\nOwnerExit {cut} reconciled={state.state.value}", flush=True)
+
+
+def _inspect_without_intent(root, directory_id, identity):
+    """Test-only recovery policy. No original port, intent or comparison pairs."""
+    from tests._preview_location import owned_slot
+
+    with owned_slot(root, directory_id, identity, None) as slot:
+        try:
+            slot.require_clean_stage()
+        except FileExistsError:
+            return "UNKNOWN", "pending"
+        try:
+            StoredPreviews(slot).snapshot()
+        except ValueError:
+            return "UNKNOWN", "invalid"
+        return "UNKNOWN", "readable"
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native fixture lock")
+def test_new_owner_without_intent(tmp_path):
+    from tests._preview_location import lock_identity
+
+    for case in ("previous", "expected", "corrupt", "pending"):
+        root = tmp_path / case
+        root.mkdir(mode=0o700)
+        info = root.lstat()
+        with (root / "preview.lock").open("xb") as stream:
+            stream.write(b"L")
+            identity = lock_identity(stream)
+        revision = int(case == "expected")
+        raw = b"{" if case == "corrupt" else encode_preview_set(entries(1 + revision))
+        (root / "preview.bin").write_bytes(revision.to_bytes(8, "big") + raw)
+        if case == "pending":
+            (root / "pending.bin").write_bytes(b"unidentified")
+
+        def evidence():
+            return {p.name: (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes())
+                    for p in root.iterdir()}
+
+        before = evidence()
+        reason = {"pending": "pending", "corrupt": "invalid"}.get(case, "readable")
+        assert _inspect_without_intent(root, (info.st_dev, info.st_ino), identity) == (
+            "UNKNOWN", reason)
+        assert evidence() == before
