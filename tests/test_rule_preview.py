@@ -1473,3 +1473,50 @@ def test_import_set_rechecks_revision_at_commit(monkeypatch):
     with pytest.raises(RevisionConflict):
         repo.import_set(encode_preview_set(entries(4)[2:]), expected_revision=0)
     assert repo.snapshot() == PreviewSnapshot(1, entries(2))
+
+
+def test_preview_selection_import_edit_export_and_evaluate():
+    initial = encode_preview_set(entries(1))
+    repo = PreviewRepository(initial)
+    other = PreviewRepository(initial)
+    base = repo.snapshot()
+    foreign = other.snapshot()
+    event = Event(ProcessSignal.PROCESS_STARTED, {"process": "demo"})
+    assert foreign == base
+    with pytest.raises(RevisionConflict):
+        repo.export_current(foreign)
+    assert evaluate_current(repo, foreign, event).status is EvaluationStatus.SELECTION_CONFLICT
+
+    incoming = PreviewEntry("chosen", ProcessStartedPreview("Example", "demo", True))
+    raw = encode_preview_set((incoming,)) + b" "
+    added = repo.import_set(raw, expected_revision=base.revision)
+    assert not added.entries[-1].preview.enabled
+    assert evaluate_current(repo, added, event).matched_ids == ()
+    selected = repo.edit(SetEnabled("chosen", True), expected_revision=added.revision)
+    with pytest.raises(RevisionConflict):
+        repo.export_current(added)
+    assert evaluate_current(repo, added, event).status is EvaluationStatus.SELECTION_CONFLICT
+    exported = repo.export_current(selected)
+    assert exported == encode_preview_set(base.entries + (incoming,))
+    assert decode_preview_set(exported) == selected.entries
+    assert repo.snapshot() is selected
+    assert evaluate_current(repo, selected, event) == SnapshotEvaluation(
+        2, EvaluationStatus.EVALUATED, ("chosen",))
+
+
+def test_export_rejects_change_during_encoding(monkeypatch):
+    from gideon.core import preview_repository
+
+    repo = PreviewRepository(encode_preview_set(entries(1)))
+    selected = repo.snapshot()
+    replacement = encode_preview_set(entries(2))
+
+    def interleave(items):
+        payload = encode_preview_set(items)
+        repo.replace(replacement, expected_revision=selected.revision)
+        return payload
+
+    monkeypatch.setattr(preview_repository, "encode_preview_set", interleave)
+    with pytest.raises(RevisionConflict):
+        repo.export_current(selected)
+    assert repo.snapshot() == PreviewSnapshot(1, entries(2))
