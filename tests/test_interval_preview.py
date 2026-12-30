@@ -263,3 +263,35 @@ def test_batch_independent_grids_and_atomic_rejection():
     for budget in (0, True, 17, 1.5):
         with pytest.raises(ValueError):
             preview_intervals(slots, 10, budget=budget)
+
+
+def test_batch_cannot_starve_tied_slots_by_advancing_early():
+    cursors = tuple((i, IntervalPreview(1, 1)) for i in range(16))
+    for slot in range(16):
+        batch = preview_intervals(cursors, 1, budget=1)
+        assert batch.issued == ((slot, IntervalSample(1, 0)),)
+        assert len(batch.cursors) == 16 and batch.deferred == 15 - slot
+        cursors = batch.cursors
+        if batch.deferred:
+            with pytest.raises(ValueError, match="Drain"):
+                preview_intervals(cursors, 2, budget=1)
+    assert preview_intervals(cursors, 1, budget=1).issued == ()
+    assert preview_intervals(cursors, 2, budget=1).deferred == 15
+
+
+def test_batch_fast_and_slow_keep_due_tick_before_large_jump():
+    limit = (1 << 63) - 1
+    slots = ((0, IntervalPreview(1, 1)), (1, IntervalPreview(10, 10)))
+    first = preview_intervals(slots, 10, budget=1)
+    assert first.issued == ((0, IntervalSample(10, 9)),)
+    with pytest.raises(ValueError, match="Drain"):
+        preview_intervals(first.cursors, limit, budget=2)
+    second = preview_intervals(first.cursors, 10, budget=1)
+    assert second.issued == ((1, IntervalSample(10, 0)),)
+    jumped = preview_intervals(second.cursors, limit, budget=2)
+    assert jumped.issued == (
+        (1, IntervalSample(limit - limit % 10, limit // 10 - 2)),
+        (0, IntervalSample(limit, limit - 11)),
+    )
+    assert jumped.deferred == 0
+    assert preview_intervals(jumped.cursors, limit, budget=2).issued == ()
