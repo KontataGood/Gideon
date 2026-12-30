@@ -3,7 +3,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from gideon.core.interval_preview import IntervalPreview, IntervalSample, SessionPreview
+from gideon.core.interval_preview import IntervalPreview, IntervalSample, SessionPreview, StagedPreview
 
 
 def test_exact_boundaries_duplicates_and_gaps():
@@ -175,3 +175,54 @@ def test_calendar_preview_cannot_reactivate_interval(synthetic_zone):
     with pytest.raises(ValueError):
         preview.advance(fresh, candidate)
     assert preview.advance(fresh, 5) == IntervalSample(None, 0)
+
+
+def test_period_cas_invalidates_pending_sample_and_requires_new_anchor():
+    preview = StagedPreview(5)
+    old = preview.begin(base_ns=100, expected_revision=0)
+    token = preview.prepare(old, 110)
+    assert token is not None
+    assert preview.replace_period(old, 7, expected_revision=0) == 1
+    with pytest.raises(RuntimeError):
+        preview.issue(old, token)
+    with pytest.raises(RuntimeError, match="Revision conflict"):
+        preview.begin(base_ns=0, expected_revision=0)
+    fresh = preview.begin(base_ns=2, expected_revision=1)
+    assert preview.prepare(fresh, 8) is None
+    current = preview.prepare(fresh, 9)
+    with pytest.raises(RuntimeError):
+        preview.issue(fresh, token)
+    with pytest.raises(RuntimeError, match="Revision conflict"):
+        preview.replace_period(fresh, 3, expected_revision=0)
+    issued = preview.issue(fresh, current)
+    assert issued == IntervalSample(9, 0)
+    with pytest.raises(RuntimeError):
+        preview.issue(fresh, current)
+    assert preview.prepare(fresh, 9) is None
+    preview.replace_period(fresh, 3, expected_revision=1)
+    assert issued == IntervalSample(9, 0)
+
+
+def test_pending_sample_is_local_and_revocable_without_revision_change():
+    left, right = StagedPreview(5), StagedPreview(5)
+    a, b = (p.begin(base_ns=0, expected_revision=0) for p in (left, right))
+    x, y = left.prepare(a, 5), right.prepare(b, 5)
+    with pytest.raises(RuntimeError):
+        left.issue(a, y)
+    with pytest.raises(RuntimeError):
+        right.revoke(a)
+    with pytest.raises(RuntimeError):
+        right.prepare(b, 10)
+    with pytest.raises(ValueError):
+        right.replace_period(b, 0, expected_revision=0)
+    with pytest.raises(ValueError):
+        right.replace_period(b, 1, expected_revision=False)
+    left.revoke(a)
+    with pytest.raises(RuntimeError):
+        left.issue(a, x)
+    fresh = left.begin(base_ns=0, expected_revision=0)
+    z = left.prepare(fresh, 5)
+    with pytest.raises(RuntimeError):
+        left.issue(fresh, x)
+    assert left.issue(fresh, z) == right.issue(b, y) == IntervalSample(5, 0)
+    assert left.revision == right.revision == 0
