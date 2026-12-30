@@ -1520,3 +1520,71 @@ def test_export_rejects_change_during_encoding(monkeypatch):
     with pytest.raises(RevisionConflict):
         repo.export_current(selected)
     assert repo.snapshot() == PreviewSnapshot(1, entries(2))
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native lock probes")
+@pytest.mark.parametrize("shutdown", ["close", "terminate", "swap"])
+def test_preview_owner_process_lock(tmp_path, shutdown, capsys):
+    import errno
+    import multiprocessing
+    from tests._preview_location import acquire_once, hold_preview_lock, lock_identity
+
+    path = tmp_path / "preview.lock"
+    path.write_bytes(b"L")
+    with path.open("r+b", buffering=0) as initial:
+        expected = lock_identity(initial)
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe()
+    worker = ctx.Process(target=hold_preview_lock, args=(tmp_path, expected, child))
+    result = "original"
+    with parent, child:
+        worker.start()
+        try:
+            child.close()
+            assert parent.poll(10) and parent.recv_bytes(8) == b"held"
+            with path.open("r+b", buffering=0) as contender:
+                with pytest.raises(OSError) as busy:
+                    acquire_once(contender, expected)
+                assert busy.value.errno in (errno.EAGAIN, errno.EACCES)
+            if shutdown == "swap":
+                candidate = tmp_path / "candidate.lock"
+                candidate.write_bytes(b"L")
+                try:
+                    candidate.replace(path)
+                except PermissionError as error:
+                    assert sys.platform == "win32" and error.winerror in (5, 32)
+                    result = f"blocked-{error.winerror}"
+                else:
+                    result = "changed"
+                    with path.open("r+b", buffering=0) as changed:
+                        with pytest.raises(ValueError, match="Changed lock object"):
+                            acquire_once(changed, expected)
+            if shutdown == "terminate":
+                worker.terminate()
+            else:
+                parent.send_bytes(b"close")
+            worker.join(5)
+            assert worker.exitcode is not None
+            assert (worker.exitcode != 0) == (shutdown == "terminate")
+        finally:
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(2)
+            if worker.is_alive():
+                worker.kill()
+                worker.join(2)
+            assert not worker.is_alive()
+            worker.close()
+
+    if shutdown == "swap":
+        if result != "changed":
+            candidate.replace(path)
+        with path.open("r+b", buffering=0) as changed:
+            with pytest.raises(ValueError, match="Changed lock object"):
+                acquire_once(changed, expected)
+    else:
+        with path.open("r+b", buffering=0) as successor:
+            acquire_once(successor, expected)
+    assert path.read_bytes() == b"L"
+    with capsys.disabled():
+        print(f"\nOwnerLock {shutdown} busy={busy.value.errno} path={result}", flush=True)
