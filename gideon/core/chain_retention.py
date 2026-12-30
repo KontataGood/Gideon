@@ -137,6 +137,11 @@ class ChainWindow:
         entry.events[uid] = item
         return item
 
+    def append_received(self, root: Receipt, parent: Receipt, uid: UUID) -> tuple[Receipt, int]:
+        """Use the same clock sample that admitted the child."""
+        item = self.append(root, parent, uid)
+        return item, self._last
+
     def finish(self, root: Receipt) -> None:
         """Retain identifiers against replay until the original expiry."""
         self._root(root).finished = True

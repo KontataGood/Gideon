@@ -33,6 +33,7 @@ class DeliveryStatus(NamedTuple):
 class _Admission:
     ticket: Receipt
     received_ns: int
+    lineage: dict[UUID, tuple[str, str, int]] | None = None
     publisher: object | None = None
 
 
@@ -47,7 +48,10 @@ class Envelope(NamedTuple):
 
 class EventIngress:
     def __init__(self, source: Source, kinds: type[Enum], *, clock: Callable[[], int],
-                 capacity: int, ttl_ns: int):
+                 capacity: int, ttl_ns: int, allow_children: bool = False):
+        if type(allow_children) is not bool:
+            raise ValueError("allow_children")
+        self._allow_children = allow_children
         if type(source) is not Source or not isinstance(kinds, type) or not issubclass(kinds, Enum):
             raise ValueError("source")
         self._source = source
@@ -103,8 +107,9 @@ class EventIngress:
 
     def _prune(self) -> None:
         retained = self._window.retained_roots()
-        for uid in self._pending.keys() - retained:
-            del self._pending[uid]
+        for uid, (ticket, _) in tuple(self._pending.items()):
+            if ticket.root_id not in retained:
+                del self._pending[uid]
         for key, record in tuple(self._accepted.items()):
             if record.ticket.root_id not in retained:
                 del self._accepted[key]
@@ -137,6 +142,8 @@ class EventIngress:
                 try:
                     ticket, now = self._open(kind, name)
                     record = _Admission(ticket, now)
+                    if self._allow_children:
+                        record.lineage = {ticket.root_id: (kind.name, name, 0)}
                     self._accepted[key] = record
                 except Denied:
                     raise
@@ -180,6 +187,38 @@ class EventIngress:
             ticket.event_id, ticket.root_id, now, kind.name, name,
         )
         return ticket, now
+
+    def append_child(self, source: Source, key: Observation, parent: Receipt,
+                     kind: Enum, label: str, data: dict) -> Receipt:
+        """Admit one synthetic observation under a previously claimed parent."""
+        with self._operation():
+            if not self._allow_children or type(key) is not Observation:
+                raise Denied("inactive")
+            name = self._validate(source, kind, label, data)
+            record = self._accepted.get(key)
+            if record is None or record.lineage is None:
+                raise Denied("inactive")
+            lineage = record.lineage
+            try:
+                self._window.check(record.ticket)
+                if (type(parent) is not Receipt or type(parent.event_id) is not UUID
+                        or parent.event_id not in lineage):
+                    raise Denied("cause")
+                depth = lineage[parent.event_id][2] + 1
+                if any((k, n) == (kind.name, name) for k, n, _ in lineage.values()):
+                    raise Denied("repeat")
+                if depth > 2:
+                    raise Denied("depth")
+                if sum(uid in self._pending for uid in lineage) >= 2:
+                    raise Denied("full")
+                ticket, now = self._window.append_received(record.ticket, parent, uuid4())
+            finally:
+                self._prune()
+            lineage[ticket.event_id] = (kind.name, name, depth)
+            self._pending[ticket.event_id] = ticket, Envelope(
+                ticket.event_id, ticket.root_id, now, kind.name, name,
+            )
+            return ticket
 
     def claim(self, ticket: Receipt) -> Envelope:
         """Return the frozen snapshot only on the first live delivery attempt."""
