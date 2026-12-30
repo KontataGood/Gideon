@@ -74,7 +74,7 @@ def hold_preview_lock(root, expected, channel):
 
 
 @contextmanager
-def owned_slot(root, directory_id, expected_lock, memory):
+def owned_slot(root, directory_id, expected_lock, memory, *, checkpoint=None):
     """Single sequential client per lease. Only a trusted pytest root is accepted."""
     from gideon.core.rule_preview import decode_preview_set
 
@@ -102,6 +102,15 @@ def owned_slot(root, directory_id, expected_lock, memory):
             check_root()
             lock = stack.enter_context(opened("preview.lock", os.O_RDWR, "r+b"))
         elif sys.platform == "win32":
+            if memory is None:
+                pin = make_windows_pin()
+                stack.enter_context(pin(root.parent, True, 1))
+                stack.enter_context(pin(root, True, 3))
+
+                def inspect(path):
+                    with pin(path, False), path.open("rb", buffering=0) as stream:
+                        return lock_identity(stream), stream.read(limit + 1)
+
             lock = stack.enter_context((root / "preview.lock").open("r+b", buffering=0))
         else:
             raise RuntimeError("Unsupported test host")
@@ -123,6 +132,8 @@ def owned_slot(root, directory_id, expected_lock, memory):
                         data = source.read(limit + 1)
                         if len(data) != os.fstat(source.fileno()).st_size:
                             raise ValueError("Incomplete record")
+                elif memory is None:
+                    _, data = inspect(root / "preview.bin")
                 else:
                     data = bytes(memory).rstrip(b"\0")
                 if not 8 < len(data) <= limit:
@@ -133,6 +144,8 @@ def owned_slot(root, directory_id, expected_lock, memory):
             def compare_exchange(self, expected, replacement):
                 if self.read() != expected:
                     return False
+                if memory is None:
+                    self.require_clean_stage()
                 revision, raw = replacement
                 if type(revision) is not int or revision != expected[0] + 1:
                     raise ValueError("Invalid revision")
@@ -146,11 +159,42 @@ def owned_slot(root, directory_id, expected_lock, memory):
                             return False
                         check("pending.bin", out)
                         verify()
+                        if checkpoint:
+                            checkpoint("before")
                         os.replace("pending.bin", "preview.bin",
                                    src_dir_fd=directory, dst_dir_fd=directory)
+                elif memory is None:
+                    target, pending = root / "preview.bin", root / "pending.bin"
+                    before = inspect(target)
+                    with pending.open("xb") as out:
+                        if out.write(data) != len(data):
+                            raise OSError("Incomplete record")
+                        staged = lock_identity(out), data
+                    if (self.read() != expected or inspect(target) != before
+                            or inspect(pending) != staged):
+                        return False
+                    verify()
+                    if checkpoint:
+                        checkpoint("before")
+                    pending.replace(target)
+                    if inspect(target) != staged:
+                        raise OSError("Unconfirmed replacement")
                 else:
                     memory[:] = data.ljust(limit, b"\0")
+                if checkpoint:
+                    checkpoint("after")
                 return True
+
+            def require_clean_stage(self):
+                verify()
+                try:
+                    if sys.platform == "linux":
+                        os.stat("pending.bin", dir_fd=directory, follow_symlinks=False)
+                    else:
+                        (root / "pending.bin").lstat()
+                except FileNotFoundError:
+                    return
+                raise FileExistsError("Unresolved candidate")
 
         yield Slot()
 
@@ -179,3 +223,54 @@ def expect_busy_owner(root, expected):
                 return
             raise
         raise AssertionError("Concurrent owner admitted")
+
+
+def make_windows_pin():
+    import ctypes as c
+    from ctypes import wintypes as w
+    from contextlib import contextmanager
+
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (w.LPCWSTR, w.DWORD, w.DWORD, c.c_void_p, w.DWORD, w.DWORD, w.HANDLE)
+    create.restype = w.HANDLE
+    info = kernel.GetFileInformationByHandleEx
+    info.argtypes = (w.HANDLE, c.c_int, c.c_void_p, w.DWORD)
+    info.restype = w.BOOL
+    close = kernel.CloseHandle
+    close.argtypes = (w.HANDLE,)
+    close.restype = w.BOOL
+
+    @contextmanager
+    def pin(path, directory, share=1):
+        # GENERIC_READ, default FILE_SHARE_READ, OPEN_EXISTING, OPEN_REPARSE_POINT.
+        flags = 0x00200000 | (0x02000000 if directory else 0)  # BACKUP_SEMANTICS
+        handle = create(str(path), 0x80000000, share, None, 3, flags, None)
+        if handle == w.HANDLE(-1).value:
+            raise c.WinError(c.get_last_error())
+        try:
+            attributes = (w.DWORD * 2)()  # FileAttributeTagInfo
+            if not info(handle, 9, attributes, c.sizeof(attributes)):
+                raise c.WinError(c.get_last_error())
+            if attributes[0] & 0x400:
+                raise ValueError("Reparse point")
+            if bool(attributes[0] & 0x10) != directory:
+                raise ValueError("Unexpected object")
+            yield
+        finally:
+            if not close(handle):
+                raise c.WinError(c.get_last_error())
+
+    return pin
+
+
+def exit_at_replace(args, raw, cut):
+    from gideon.core.preview_repository import StoredPreviews
+
+    def checkpoint(stage):
+        if stage == cut:
+            os._exit(23)  # Only this spawned fixture owner, before any CAS reply.
+
+    with owned_slot(*args, checkpoint=checkpoint) as slot:
+        StoredPreviews(slot).replace(raw, expected_revision=0)
+    raise AssertionError("Crash boundary missed")
