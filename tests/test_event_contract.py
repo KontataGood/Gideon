@@ -929,3 +929,79 @@ def test_journal_crash_never_resumes_dispatch(cut, calls, expected):
     assert retry(fresh_peer, 110) == (Delivery.DENIED, None)
     assert not recovered.steps and recovered.receipts == journal.receipts
     assert published == [uid] * calls
+
+
+# Autom Task 55e8bc85: event_bus.py:171-175, process_watcher.py:167-207.
+# Only the started delta. The upstream bus ignores callback return values.
+class StartedDelta:
+    def __init__(self):
+        self.previous = set()
+
+    def poll(self, current, typed, global_listeners):
+        for name in current - self.previous:
+            for callback in typed:
+                callback(name)
+            for callback in global_listeners:
+                callback(name)
+        self.previous = current
+
+
+class SubscriberStatus(Enum):
+    PUBLISHED = "published"
+    UNKNOWN = "unknown"
+
+
+def test_unguarded_failure_prevents_upstream_snapshot_commit():
+    delta, later = StartedDelta(), []
+
+    def fail(name):
+        raise RuntimeError("synthetic")
+
+    try:
+        delta.poll({"demo"}, [fail], [later.append])
+    except RuntimeError as error:
+        assert str(error) == "synthetic"
+    else:
+        raise AssertionError("Expected unguarded callback failure")
+    assert not later and not delta.previous
+
+
+def test_isolated_subscriber_preserves_delta_and_never_replays_unknown():
+    from gideon.core.event_ingress import EventIngress, Source
+
+    source, bus = Source(), EventBus()
+    ingress = EventIngress(source, ProcessKind, clock=lambda: 100, capacity=2, ttl_ns=10)
+    bridge = IngressBridge(ingress, bus)
+    delta, later, attempts, reports = StartedDelta(), [], [], []
+
+    def listener(event):
+        name = event.data["process"]
+        attempts.append(name)
+        if name == "demo":
+            raise RuntimeError("private synthetic detail")
+
+    def subscriber(name):
+        # Local status channel. Never retry prepare or forward on failure.
+        status = SubscriberStatus.UNKNOWN
+        try:
+            key = ingress.prepare(source, ProcessKind.PROCESS_STARTED,
+                                  "ProcessWatcher", {"process": name})
+            bridge.forward(source, key)
+            if bridge.receipt(source, key).publication is Publication.PUBLISHED:
+                status = SubscriberStatus.PUBLISHED
+        except Exception:
+            status = SubscriberStatus.UNKNOWN
+        reports.append(status)
+
+    bus.subscribe_all(listener)
+    try:
+        delta.poll({"demo"}, [subscriber], [later.append])
+        assert delta.previous == {"demo"}
+        assert reports == [SubscriberStatus.UNKNOWN]
+        delta.poll({"demo"}, [subscriber], [later.append])
+        delta.poll({"demo", "next"}, [subscriber], [later.append])
+        assert attempts == later == ["demo", "next"]
+        assert reports == [SubscriberStatus.UNKNOWN, SubscriberStatus.PUBLISHED]
+        assert delta.previous == {"demo", "next"}
+    finally:
+        assert bridge.stop()
