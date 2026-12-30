@@ -1323,3 +1323,60 @@ def test_windows_share_matrix(tmp_path, windows_pin, capsys, directory_share, fi
         replacement.replace(control)
         assert control.read_bytes() == b"after"
         assert marker.read_bytes() == b"unchanged"
+
+
+def test_owner_turnover_fences_inflight_cas():
+    """One broker, two client sessions. Rotation preserves the exact slot."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event as Signal, Lock
+
+    lock = Lock()
+    owner = object()
+    record = (0, encode_preview_set(entries(1)))
+    pending, resume = Signal(), Signal()
+    writes = []
+
+    class Port:
+        def __init__(self, token):
+            self.token = token
+
+        def read(self):
+            with lock:
+                if self.token is not owner:
+                    raise PermissionError("Retired session")
+                return record
+
+        def compare_exchange(self, expected, replacement):
+            nonlocal record
+            with lock:
+                if self.token is not owner or record != expected:
+                    return False
+                record = replacement
+                writes.append(record[0])
+                return True
+
+    class DelayedPort(Port):
+        def compare_exchange(self, expected, replacement):
+            pending.set()
+            assert resume.wait(5)
+            return super().compare_exchange(expected, replacement)
+
+    retired = StoredPreviews(DelayedPort(owner))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        stale = pool.submit(retired.replace, encode_preview_set(entries(2)), expected_revision=0)
+        try:
+            assert pending.wait(2)
+            with lock:
+                owner = object()
+            current = StoredPreviews(Port(owner))
+            assert current.snapshot() == PreviewSnapshot(0, entries(1))
+        finally:
+            resume.set()
+        with pytest.raises(RevisionConflict):
+            stale.result(timeout=2)
+    assert writes == []
+    with pytest.raises(PermissionError):
+        retired.snapshot()
+    assert current.replace(encode_preview_set(entries(3)), expected_revision=0) == (
+        PreviewSnapshot(1, entries(3)))
+    assert writes == [1]
