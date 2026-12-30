@@ -28,6 +28,25 @@ def _dependencies():
     sys.path.append(str(packages))
 
 
+def _check(request):
+    if (request.method != "POST"
+            or request.url != MOCK_ENDPOINT
+            or request.headers.get_list("host") != ["mock.invalid:11434"]
+            or "proxy-authorization" in request.headers
+            or "authorization" in request.headers
+            or request.content != MOCK_BODY):
+        raise RuntimeError("Unexpected SDK request")
+
+
+def _options(kwargs, respond):
+    import httpx
+
+    if any(k in kwargs for k in ("transport", "mounts", "proxy")):
+        raise RuntimeError("Transport override")
+    kwargs.update(transport=httpx.MockTransport(respond), trust_env=False, follow_redirects=False)
+    return kwargs
+
+
 def exercise(failure, *, hold=False, gated=False):
     if not sys.flags.isolated or not sys.flags.no_site or type(failure) is not bool:
         raise RuntimeError("Invalid fixture context")
@@ -44,18 +63,11 @@ def exercise(failure, *, hold=False, gated=False):
     class Denied(Exception):
         pass
 
-    def check(request):
-        if (request.method != "POST"
-                or request.url != MOCK_ENDPOINT
-                or "authorization" in request.headers
-                or request.content != MOCK_BODY):
-            raise RuntimeError("Unexpected SDK request")
-
     def respond(request):
         attempts.append(request.url)
         if not authorized or len(attempts) != 1:
             raise RuntimeError("Unexpected dispatch")
-        check(request)
+        _check(request)
         if hold:
             from threading import Event
 
@@ -69,17 +81,11 @@ def exercise(failure, *, hold=False, gated=False):
         return httpx.Response(200, json={"message": {"role": "assistant", "content": "offline"}})
 
     # Ollama also constructs a module-level client during import.
-    def options(kwargs):
-        if any(k in kwargs for k in ("transport", "mounts", "proxy")):
-            raise RuntimeError("Transport override")
-        kwargs.update(transport=httpx.MockTransport(respond), trust_env=False, follow_redirects=False)
-        return kwargs
-
     def authorize(request):
         nonlocal authorized
         if authorized:
             raise Denied
-        check(request)
+        _check(request)
         sys.stdout.buffer.write(b"?")
         sys.stdout.buffer.flush()
         stream = sys.stdin.buffer.raw
@@ -89,14 +95,14 @@ def exercise(failure, *, hold=False, gated=False):
 
     class Local(httpx.Client):
         def __init__(self, **kwargs):
-            super().__init__(**options(kwargs))
+            super().__init__(**_options(kwargs, respond))
             if gated:
                 self.event_hooks["request"].append(authorize)
             clients.append(self)
 
     class LocalAsync(httpx.AsyncClient):
         def __init__(self, **kwargs):
-            super().__init__(**options(kwargs))
+            super().__init__(**_options(kwargs, respond))
 
     httpx.Client, httpx.AsyncClient = Local, LocalAsync
     try:
