@@ -769,3 +769,108 @@ def test_sqlite_refuses_invalid_slot_before_read_or_cas(fault):
         assert not any(sql.startswith("UPDATE") for sql in statements)
         reads = [sql for sql in statements if sql.startswith("SELECT payload")]
         assert len(reads) == (2 if fault == "bad_json" else 0)
+
+
+@pytest.mark.parametrize("name", [
+    "../preview.sqlite", "sub/preview.sqlite", "/preview.sqlite", r"C:\preview.sqlite",
+    r"\\server\share\preview.sqlite", r"\\?\C:\preview.sqlite", r"\\.\NUL",
+    "NUL", "preview.sqlite:stream", "preview.sqlite.", "PREVIEW.SQLITE",
+    "file:preview.sqlite?mode=rw", b"preview.sqlite", None,
+])
+def test_location_rejects_external_names_before_lookup(tmp_path, monkeypatch, name):
+    from tests._preview_location import Location, new_preflight
+
+    inspect = new_preflight(tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(type(tmp_path), "lstat", lambda *_: pytest.fail("unexpected lookup"))
+        assert inspect(name) is Location.DENIED
+
+
+@pytest.mark.parametrize("suffix", ["", "-journal", "-wal", "-shm", ".other"])
+def test_location_denies_preexisting_objects(tmp_path, suffix):
+    from tests._preview_location import Location, new_preflight
+
+    inspect = new_preflight(tmp_path)
+    path = tmp_path / "preview-zone" / ("preview.sqlite" + suffix)
+    assert inspect("preview.sqlite") is Location.UNVERIFIED
+    path.write_bytes(b"synthetic")
+    assert inspect("preview.sqlite") is Location.DENIED
+    assert path.read_bytes() == b"synthetic"
+
+
+def test_location_directory_swap_and_missing_root(tmp_path):
+    from tests._preview_location import Location, new_preflight
+
+    inspect = new_preflight(tmp_path)
+    root = tmp_path / "preview-zone"
+    root.rename(tmp_path / "original")
+    assert inspect("preview.sqlite") is Location.DENIED
+    root.mkdir()
+    assert inspect("preview.sqlite") is Location.DENIED
+
+
+def test_location_hard_link_and_directory(tmp_path):
+    from tests._preview_location import Location, new_preflight
+
+    inspect = new_preflight(tmp_path)
+    entry = tmp_path / "preview-zone" / "preview.sqlite"
+    target = tmp_path / "synthetic"
+    target.write_bytes(b"fixture")
+    entry.hardlink_to(target)
+    assert inspect(entry.name) is Location.DENIED
+    entry.unlink()
+    entry.mkdir()
+    assert inspect(entry.name) is Location.DENIED
+
+
+def test_location_reparse_attribute():
+    import stat
+    from types import SimpleNamespace
+    from tests._preview_location import _plain_directory
+
+    info = SimpleNamespace(st_mode=stat.S_IFDIR, st_ino=1,
+                           st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    assert not _plain_directory(info)
+
+
+def test_location_symlinks_inside_fixture(tmp_path):
+    from tests._preview_location import Location, new_preflight
+
+    inspect = new_preflight(tmp_path)
+    root = tmp_path / "preview-zone"
+    dangling = root / "preview.sqlite"
+    try:
+        dangling.symlink_to(tmp_path / "missing")
+    except OSError as error:
+        if getattr(error, "winerror", None) == 1314:
+            pytest.skip("Windows runner lacks symbolic link privilege")
+        raise
+    assert inspect(dangling.name) is Location.DENIED
+    dangling.unlink()
+    target = root.rename(tmp_path / "original")
+    root.symlink_to(target, target_is_directory=True)
+    assert inspect("preview.sqlite") is Location.DENIED
+
+
+def test_location_swap_after_listing_does_not_grant_access(tmp_path, monkeypatch):
+    from tests._preview_location import Location, new_preflight
+
+    inspect = new_preflight(tmp_path)
+    root = tmp_path / "preview-zone"
+    original = type(root).iterdir
+
+    def swap(path):
+        assert path == root
+        listing = list(original(path))
+        path.rename(tmp_path / "previous")
+        path.mkdir()
+        (path / "preview.sqlite-wal").write_bytes(b"fixture")
+        return iter(listing)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(root), "iterdir", swap)
+        assert inspect("preview.sqlite") is Location.UNVERIFIED
+    assert inspect("preview.sqlite") is Location.DENIED
+    assert not (root / "preview.sqlite").exists()
+    with pytest.raises(FileExistsError):
+        new_preflight(tmp_path)
