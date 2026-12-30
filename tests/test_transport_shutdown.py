@@ -255,7 +255,7 @@ def transfer_host():
     return _transfer_host(_LOCAL, _BODY)
 
 
-def _transfer_host(expected_endpoint, expected_body):
+def _transfer_host(expected_endpoint, expected_body, *, verify_peer=False):
     from threading import Lock
     from gideon.permissions import Permit
 
@@ -263,6 +263,26 @@ def _transfer_host(expected_endpoint, expected_body):
     state = SimpleNamespace(now=0, accepted=Mock(), locked=lock.locked)
     active = approved_call = None
     session = object()
+    peer = None
+    observed = None
+    generation = 0
+
+    def observe(instance, evidence):
+        # Trusted synthetic observer only. Never use a caller-supplied service name as identity.
+        nonlocal active, peer, observed, generation
+        valid = _preflight(evidence, mock_profile=True) and type(instance) is object
+        with lock:
+            generation += 1
+            if (not valid or type(state.now) is not int or state.now < 0
+                    or (observed is not None and state.now < observed)):
+                active = peer = observed = None
+                return
+            if instance is not peer:
+                active = None
+            peer, observed = instance, state.now
+
+    if verify_peer:
+        state.observe = observe
 
     def restart():
         nonlocal session, active, approved_call
@@ -270,7 +290,7 @@ def _transfer_host(expected_endpoint, expected_body):
             if session is None:
                 raise RuntimeError("Retired host")
             session = active = approved_call = None
-        return _transfer_host(expected_endpoint, expected_body)
+        return _transfer_host(expected_endpoint, expected_body, verify_peer=verify_peer)
 
     state.restart = restart
 
@@ -288,10 +308,16 @@ def _transfer_host(expected_endpoint, expected_body):
             active = None
             if session is None or confirmed is not True:
                 return
+            if verify_peer and (peer is None or observed != state.now or type(state.now) is not int):
+                return
+            baseline, issued = generation, state.now
             owner = session
             expires = state.now + 5
 
             def valid():
+                if verify_peer and (type(state.now) is not int or not issued <= state.now < issued + 2
+                                    or generation <= baseline or observed != state.now):
+                    return False
                 return session is owner and active is permit and state.now < expires
 
             def consume():
@@ -407,8 +433,8 @@ def _pilot_profile():
     )
 
 
-def _preflight(snapshot):
-    expected = _pilot_profile()
+def _preflight(snapshot, *, mock_profile=False):
+    expected = _mock_peer_profile() if mock_profile else _pilot_profile()
     return (type(snapshot) is dict and snapshot.keys() == expected.keys()
             and all(type(snapshot[k]) is type(v) and snapshot[k] == v
                     for k, v in expected.items()))
@@ -779,3 +805,41 @@ def test_offline_budget_rejects_invalid_clock(bad_tick):
         now = bad_tick
         with pytest.raises(RequestTimedOut):
             offline_remaining(90)
+
+
+def _mock_peer_profile():
+    from gideon.ai._offline_ollama import MOCK_ENDPOINT
+
+    return _pilot_profile() | {"listener": MOCK_ENDPOINT, "model": "fixture"}
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "missing", "no_refresh", "replacement", "digest", "model", "cloud",
+    "unknown", "expired", "rollback", "stale", "restored",
+])
+def test_probe_peer_at_dispatch(case):
+    from gideon.ai._offline_ollama import MOCK_BODY, MOCK_ENDPOINT
+    from gideon.ai.offline_admission import ProbeAdmission
+
+    state, approve, _, _ = _transfer_host(MOCK_ENDPOINT, MOCK_BODY, verify_peer=True)
+    call, instance = object(), object()
+    state.now = 10
+    if case != "missing":
+        state.observe(instance, _mock_peer_profile())
+    approve(call, True)
+    probe = ProbeAdmission(state.bind(call), MOCK_ENDPOINT, "fixture", "a" * 64, MOCK_BODY)
+    state.now = {"expired": 12, "rollback": 9, "stale": 10}.get(case, 11)
+    evidence = _mock_peer_profile()
+    evidence.update({
+        "digest": {"digest": "b" * 64}, "model": {"model": "other"},
+        "cloud": {"no_cloud": "0"}, "unknown": {"egress_blocked": None},
+    }.get(case, {}))
+    if case != "no_refresh":
+        state.observe(object() if case in ("replacement", "restored") else instance, evidence)
+    if case == "restored":
+        state.observe(instance, _mock_peer_profile())
+    if case == "stale":
+        state.now = 11
+    assert probe.consume() is (case == "ok")
+    assert not probe.consume()
+    assert state.accepted.call_count == int(case == "ok")
