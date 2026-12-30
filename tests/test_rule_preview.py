@@ -311,8 +311,6 @@ def slot(tmp_path):
                 if self.read() != expected:
                     return False
                 self.attempts += 1
-                if memory is None:
-                    self.require_clean_stage()
                 revision, raw = replacement
                 stream = stage.open("xb")
                 try:
