@@ -1,4 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
+from threading import Event as Signal
 from enum import Enum, auto
 from unittest.mock import Mock
 
@@ -470,3 +473,135 @@ def test_children_require_explicit_opt_in(host):
         ingress.append_child(source, key, root, Kind.PROCESS_STOPPED, "ProcessWatcher",
                              {"process": "demo"})
     assert ingress.take() is None
+
+
+@pytest.fixture
+def family():
+    source = Source()
+    ingress = EventIngress(source, Kind, clock=lambda: 100, capacity=2, ttl_ns=10,
+                           allow_children=True)
+
+    def root():
+        key = prepare((ingress, source, None))
+        return key, ingress.deliver(source, key).pending
+
+    def child(key, parent, name):
+        return ingress.append_child(source, key, parent, Kind.PROCESS_STOPPED,
+                                    "ProcessWatcher", {"process": name})
+
+    try:
+        yield ingress, source, root, child
+    finally:
+        assert ingress.stop()
+
+
+@contextmanager
+def paused_after(monkeypatch, owner, method, operation):
+    """Hold the first successful mutation before its caller receives the result."""
+    entered, release = Signal(), Signal()
+    original = getattr(owner, method)
+
+    def hold(*args):
+        result = original(*args)
+        entered.set()
+        assert release.wait(5)
+        return result
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(owner, method, hold)
+        active = pool.submit(operation)
+        try:
+            assert entered.wait(2)
+            yield active
+        finally:
+            release.set()
+
+
+@pytest.mark.parametrize("descendant", [False, True])
+def test_family_single_claim_with_lost_response(family, monkeypatch, descendant):
+    ingress, source, root, child = family
+    key, parent = root()
+    ticket = parent
+    if descendant:
+        ingress.claim(parent)
+        ticket = child(key, parent, "one")
+
+    with paused_after(monkeypatch, ingress._window, "claim", lambda: ingress.claim(ticket)) as active:
+        with pytest.raises(Denied, match="busy"):
+            ingress.claim(ticket)
+        with pytest.raises(Denied, match="busy"):
+            ingress.take()
+    active.result(timeout=2)  # drop the response
+    with pytest.raises(Denied, match="claimed"):
+        ingress.claim(ticket)
+    assert ingress.deliver(source, key).pending is None
+    assert ingress.take() is None
+
+
+def test_family_final_slot_and_lost_child_receipt(family, monkeypatch):
+    ingress, _, root, child = family
+    a, first = root()
+    b, second = root()
+    ingress.claim(first)
+    ingress.claim(second)
+    left = child(a, first, "left")
+    right = child(a, first, "right")
+    ingress.claim(left)
+    ingress.claim(right)
+
+    with paused_after(monkeypatch, ingress._window, "append_received",
+                      lambda: child(a, left, "leaf")) as active:
+        with pytest.raises(Denied, match="busy"):
+            child(a, right, "other")
+        with pytest.raises(Denied, match="busy"):
+            child(b, second, "leaf")
+    active.result(timeout=2)  # receipt lost before claim
+    with pytest.raises(Denied, match="repeat"):
+        child(a, left, "leaf")
+    with pytest.raises(Denied, match="budget"):
+        child(a, right, "other")
+    peer = child(b, second, "leaf")
+    one = ingress.take()
+    two = ingress.take()
+    assert (one.correlation_id, two.correlation_id) == (first.root_id, second.root_id)
+    assert one.receive_id != two.receive_id == peer.event_id
+    assert ingress.take() is None
+
+
+@pytest.mark.parametrize("method", ["append_received", "claim"])
+def test_family_stop_before_handoff(family, monkeypatch, method):
+    ingress, _, root, child = family
+    key, parent = root()
+    ingress.claim(parent)
+    if method == "claim":
+        ticket = child(key, parent, "one")
+        operation = lambda: ingress.claim(ticket)
+    else:
+        operation = lambda: child(key, parent, "one")
+    with paused_after(monkeypatch, ingress._window, method, operation) as active:
+        assert ingress.stop() is False
+    with pytest.raises(Denied, match="closed"):
+        active.result(timeout=2)
+    assert ingress.stop()
+    with pytest.raises(Denied, match="closed"):
+        ingress.take()
+
+
+def test_family_bridge_revocation_drops_child_before_root_publish(family, monkeypatch):
+    from gideon.core.event_bus import EventBus
+    from gideon.core.ingress_bridge import IngressBridge
+
+    ingress, source, root, child = family
+    key, parent = root()
+    bus, seen = EventBus(), []
+    bus.subscribe_all(seen.append)
+    bridge = IngressBridge(ingress, bus)
+    with paused_after(monkeypatch, ingress, "claim", lambda: bridge.forward(source, key)) as active:
+        pending = child(key, parent, "one")
+        assert bridge.stop() is False
+    with pytest.raises(Denied, match="closed"):
+        active.result(timeout=2)
+    assert bridge.stop()
+    with pytest.raises(Denied, match="closed"):
+        ingress.claim(pending)
+    assert not seen
