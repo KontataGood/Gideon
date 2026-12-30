@@ -1,10 +1,13 @@
 """Inert preview snapshots. No filesystem or execution adapter."""
 
+from dataclasses import replace
 from enum import Enum
 from threading import Lock
 from typing import NamedTuple, Protocol
 
-from gideon.core.rule_preview import PreviewEntry, decode_preview_set, encode_preview_set
+from gideon.core.rule_preview import (
+    PreviewEntry, ProcessStartedPreview, decode_preview_set, encode_preview_set,
+)
 
 
 class RevisionConflict(Exception):
@@ -21,6 +24,48 @@ def _validate_revision(revision: int) -> None:
         raise ValueError("Invalid expected revision")
 
 
+class AddRule(NamedTuple):
+    id: str
+    preview: ProcessStartedPreview
+
+
+class ReplaceRule(NamedTuple):
+    id: str
+    preview: ProcessStartedPreview
+
+
+class DeleteRule(NamedTuple):
+    id: str
+
+
+class SetEnabled(NamedTuple):
+    id: str
+    enabled: bool
+
+
+RuleEdit = AddRule | ReplaceRule | DeleteRule | SetEnabled
+
+
+def _edited(entries: tuple[PreviewEntry, ...], edit: RuleEdit) -> bytes:
+    if type(edit) not in (AddRule, ReplaceRule, DeleteRule, SetEnabled) or type(edit.id) is not str:
+        raise ValueError("Invalid preview edit")
+    updated = list(entries)
+    if type(edit) is AddRule:
+        updated.append(PreviewEntry(edit.id, edit.preview))
+    else:
+        index = next((i for i, entry in enumerate(entries) if entry.id == edit.id), None)
+        if index is None:
+            raise ValueError("Unknown preview ID")
+        if type(edit) is DeleteRule:
+            del updated[index]
+        elif type(edit) is ReplaceRule:
+            updated[index] = PreviewEntry(edit.id, edit.preview)
+        else:
+            preview = replace(entries[index].preview, enabled=edit.enabled)
+            updated[index] = PreviewEntry(edit.id, preview)
+    return encode_preview_set(tuple(updated))
+
+
 class PreviewRepository:
     def __init__(self, initial: bytes):
         self._current = PreviewSnapshot(0, decode_preview_set(initial))
@@ -29,6 +74,14 @@ class PreviewRepository:
     def snapshot(self) -> PreviewSnapshot:
         with self._lock:
             return self._current
+
+    def edit(self, change: RuleEdit, *, expected_revision: int) -> PreviewSnapshot:
+        _validate_revision(expected_revision)
+        base = self.snapshot()
+        if base.revision != expected_revision:
+            raise RevisionConflict("Preview revision changed")
+        raw = _edited(base.entries, change)
+        return self.replace(raw, expected_revision=expected_revision)
 
     def replace(self, raw: bytes, *, expected_revision: int) -> PreviewSnapshot:
         _validate_revision(expected_revision)
