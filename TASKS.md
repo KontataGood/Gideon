@@ -206,6 +206,7 @@
 | Стенд SQLite | test_sqlite_exact_bytes_and_revision, test_sqlite_competing_client_commits_between_read_and_cas и test_sqlite_rollback_after_update проверяют два подключения и отказ после UPDATE | Отказ внутри транзакции одного процесса |
 | Проверка состояния SQLite | test_sqlite_refuses_invalid_slot_before_read_or_cas проверяет версию, единственность строки, типы, размер до выборки и JSON перед заменой | Только синтетические состояния в памяти, без проверки произвольных сторонних БД |
 | Межпроцессная граница SQLite | test_sqlite_spawn_transaction_boundary проверяет SQLITE_BUSY, выход до COMMIT и чтение после подтверждённой фиксации | Только два процесса в tmp_path. Защита путей и потеря питания не проверены |
+| Место SQLite | tests/_preview_location.py и test_location_* проверяют фиксированное имя, подмену каталога, ссылки и sidecar внутри tmp_path | Открытие запрещено даже при пустом каталоге. Нет защищённой привязки пути при открытии и последующей работе SQLite |
 | Сквозной предпросмотр | tests/test_rule_preview.py — test_preview_edit_lost_ack_and_inflight_evaluation | Нет исполнения действий или автоматического применения изменений |
 
 В сквозном сценарии ревизия хранилища меняется с 7 на 8 при единственной
