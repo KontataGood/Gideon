@@ -148,3 +148,44 @@ class StagedPreview:
         self._preview = candidate
         self._revision += 1
         return self._revision
+
+
+_MAX_SCHEDULES = 16
+
+
+@dataclass(frozen=True, slots=True)
+class IntervalBatch:
+    cursors: tuple[tuple[int, IntervalPreview], ...]
+    issued: tuple[tuple[int, IntervalSample], ...]
+    deferred: int
+
+
+def preview_intervals(cursors: tuple[tuple[int, IntervalPreview], ...],
+                      now_ns: int, *, budget: int) -> IntervalBatch:
+    """Preview one virtual tick. Drain deferred slots at the same tick."""
+    _tick(now_ns)
+    if type(budget) is not int or not 1 <= budget <= _MAX_SCHEDULES:
+        raise ValueError("Invalid preview budget")
+    if type(cursors) is not tuple or not 1 <= len(cursors) <= _MAX_SCHEDULES:
+        raise ValueError("Invalid schedule count")
+    updated = {}
+    due = []
+    for entry in cursors:
+        if type(entry) is not tuple or len(entry) != 2:
+            raise ValueError("Invalid schedule entry")
+        slot, cursor = entry
+        if (type(slot) is not int or not 0 <= slot < _MAX_SCHEDULES
+                or slot in updated or type(cursor) is not IntervalPreview):
+            raise ValueError("Invalid schedule slot")
+        step = cursor.advance(now_ns)
+        if step.latest_ns is None:
+            updated[slot] = step.cursor
+        else:
+            updated[slot] = cursor
+            due.append((step.latest_ns, slot, step))
+
+    issued = []
+    for latest, slot, step in sorted(due)[:budget]:
+        updated[slot] = step.cursor
+        issued.append((slot, IntervalSample(latest, step.skipped)))
+    return IntervalBatch(tuple(sorted(updated.items())), tuple(issued), len(due) - len(issued))

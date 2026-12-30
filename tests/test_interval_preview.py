@@ -3,7 +3,9 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from gideon.core.interval_preview import IntervalPreview, IntervalSample, SessionPreview, StagedPreview
+from gideon.core.interval_preview import (
+    IntervalPreview, IntervalSample, SessionPreview, StagedPreview, preview_intervals,
+)
 
 
 def test_exact_boundaries_duplicates_and_gaps():
@@ -226,3 +228,38 @@ def test_pending_sample_is_local_and_revocable_without_revision_change():
         left.issue(fresh, x)
     assert left.issue(fresh, z) == right.issue(b, y) == IntervalSample(5, 0)
     assert left.revision == right.revision == 0
+
+
+def test_batch_drains_ties_in_slot_order_without_replaying():
+    slots = tuple((i, IntervalPreview(5, 5)) for i in reversed(range(16)))
+    batch = preview_intervals(slots, 15, budget=3)
+    assert batch == preview_intervals(tuple(reversed(slots)), 15, budget=3)
+    assert batch.issued == tuple((i, IntervalSample(15, 2)) for i in range(3))
+    assert batch.deferred == 13
+    tail = preview_intervals(batch.cursors, 15, budget=16)
+    assert tail.issued == tuple((i, IntervalSample(15, 2)) for i in range(3, 16))
+    assert tail.deferred == 0
+    assert preview_intervals(tail.cursors, 15, budget=1).issued == ()
+    assert all(cursor.through_ns is None for _, cursor in slots)
+
+
+def test_batch_independent_grids_and_atomic_rejection():
+    slots = ((0, IntervalPreview(5, 5)), (2, IntervalPreview(4, 4)), (1, IntervalPreview(11, 1)))
+    first = preview_intervals(slots, 10, budget=1)
+    assert first.issued == ((2, IntervalSample(8, 1)),)
+    assert first.deferred == 1
+    with pytest.raises(ValueError):
+        preview_intervals(first.cursors, 9, budget=1)
+    second = preview_intervals(first.cursors, 10, budget=1)
+    assert second.issued == ((0, IntervalSample(10, 1)),)
+    assert preview_intervals(second.cursors, 11, budget=1).issued == ((1, IntervalSample(11, 0)),)
+    for bad in (0, -1, True, 1.5):
+        with pytest.raises(ValueError):
+            IntervalPreview(1, bad)
+    for invalid in ((), slots + (slots[0],), ((True, slots[0][1]),), ((0, None),),
+                    tuple((i, slots[0][1]) for i in range(17))):
+        with pytest.raises(ValueError):
+            preview_intervals(invalid, 10, budget=1)
+    for budget in (0, True, 17, 1.5):
+        with pytest.raises(ValueError):
+            preview_intervals(slots, 10, budget=budget)
