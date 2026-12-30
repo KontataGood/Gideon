@@ -689,3 +689,36 @@ def test_stop_after_child_claim_prevents_publish_and_next_child(family, monkeypa
     with pytest.raises(Denied, match="closed"):
         bridge.forward_child(source, key, parent, first)
     assert not seen
+
+
+def test_ingress_ttl_retention_and_sample(capsys):
+    from time import perf_counter_ns
+
+    source = Source()
+    now = 100
+    ingress = EventIngress(source, Kind, clock=lambda: now, capacity=4, ttl_ns=10,
+                           allow_children=True)
+    data = {"process": "demo"}
+    start = perf_counter_ns()
+    for _ in range(20):
+        roots = set()
+        for count in range(1, 5):
+            key = ingress.prepare(source, Kind.PROCESS_STARTED, "ProcessWatcher", data)
+            root = ingress.deliver(source, key).pending
+            ingress.claim(root)
+            roots.add(root.root_id)
+            for name in ("one", "two"):
+                ingress.append_child(source, key, root, Kind.PROCESS_STOPPED,
+                                     "ProcessWatcher", {"process": name})
+            # Leave both children pending across expiry to exercise lazy pruning.
+            assert ingress._window.retained_roots() == roots
+            assert len(ingress._accepted) == count
+            assert len(ingress._pending) == count * 2
+            assert all(len(a.lineage) == 3 for a in ingress._accepted.values())
+            assert all(len(e.events) == 3 for e in ingress._window._entries.values())
+        now += 10
+    elapsed = perf_counter_ns() - start
+    assert ingress.stop()
+    assert not ingress._pending and not ingress._accepted and not ingress._window._entries
+    with capsys.disabled():
+        print(f"\nIngress sample 80 roots 160 children: {elapsed / 1e6:.3f} ms", flush=True)

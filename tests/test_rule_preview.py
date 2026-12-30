@@ -949,3 +949,38 @@ def test_current_selection_requires_reselection_after_identical_replace():
     assert evaluate_current(repo, fresh, event) == SnapshotEvaluation(1, EvaluationStatus.EVALUATED)
     assert evaluate_current(object(), fresh, event) == SnapshotEvaluation(
         None, EvaluationStatus.SELECTION_CONFLICT)
+
+
+def test_maximum_preview_retention_and_sample(capsys):
+    from time import perf_counter_ns
+
+    process = "p" * 200
+
+    def document(width, extra):
+        return encode_preview_set(tuple(
+            PreviewEntry(f"id{i}", ProcessStartedPreview("n" * (width + (i < extra)), process, True))
+            for i in range(16)
+        ))
+
+    width, extra = divmod(8192 - len(document(1, 0)), 16)
+    raw = document(1 + width, extra)
+    assert len(raw) == 8192
+    repo = PreviewRepository(raw)
+    event = Event(ProcessSignal.PROCESS_STARTED, {"process": process})
+    ids = tuple(f"id{i}" for i in range(16))
+    elapsed = 0
+    for revision in range(10):
+        selected = repo.snapshot()
+        expected = SnapshotEvaluation(revision, EvaluationStatus.EVALUATED, ids)
+        start = perf_counter_ns()
+        for _ in range(10):
+            assert evaluate_current(repo, selected, event) == expected
+        elapsed += perf_counter_ns() - start
+        # White-box retention guard: no repository history or results cache.
+        assert set(vars(repo)) == {"_lock", "_current"}
+        assert repo._current is selected and len(selected.entries) == 16
+        if revision < 9:
+            repo.replace(raw, expected_revision=revision)
+            assert evaluate_current(repo, selected, event).status is EvaluationStatus.SELECTION_CONFLICT
+    with capsys.disabled():
+        print(f"\nPreview sample 100 evaluations: {elapsed / 1e6:.3f} ms", flush=True)
