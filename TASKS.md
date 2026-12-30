@@ -209,7 +209,7 @@
 | Проверка состояния SQLite | test_sqlite_refuses_invalid_slot_before_read_or_cas проверяет версию, единственность строки, типы, размер до выборки и JSON перед заменой | Только синтетические состояния в памяти, без проверки произвольных сторонних БД |
 | Межпроцессная граница SQLite | test_sqlite_spawn_transaction_boundary проверяет SQLITE_BUSY, выход до COMMIT и чтение после подтверждённой фиксации | Только два процесса в tmp_path. Защита путей и потеря питания не проверены |
 | Место SQLite | tests/_preview_location.py и test_location_* проверяют фиксированное имя, подмену каталога, ссылки и sidecar внутри tmp_path | Открытие запрещено даже при пустом каталоге. Нет защищённой привязки пути при открытии и последующей работе SQLite |
-| Результат по выбранной ревизии | tests/test_rule_preview.py — test_snapshot_conflict_precedes_evaluation и test_snapshot_contract_limits_and_redaction | Нет проверки последней версии хранилища или идентичности разных репозиториев |
+| Результат по выбранной ревизии | tests/test_rule_preview.py — test_snapshot_conflict_precedes_evaluation и test_snapshot_contract_limits_and_redaction | evaluate_current проверяет идентичность текущего объекта в памяти (test_current_selection_*). Внешнее хранилище вне контракта |
 | Сквозной предпросмотр | tests/test_rule_preview.py — test_preview_edit_lost_ack_and_inflight_evaluation | Нет исполнения действий или автоматического применения изменений |
 
 В сквозном сценарии ревизия хранилища меняется с 7 на 8 при единственной
