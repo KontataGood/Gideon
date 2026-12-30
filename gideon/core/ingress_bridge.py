@@ -6,10 +6,10 @@ from typing import NamedTuple
 from threading import Lock
 from uuid import UUID
 
-from gideon.core.chain_retention import Denied
+from gideon.core.chain_retention import Denied, Receipt
 from gideon.core.event import Event
 from gideon.core.event_bus import EventBus
-from gideon.core.event_ingress import EventIngress, Observation, Source
+from gideon.core.event_ingress import Envelope, EventIngress, Observation, Source
 
 
 class ProcessSignal(Enum):
@@ -68,15 +68,35 @@ class IngressBridge:
         with self._operation():
             status, record = self._ingress._delivery(source, key, accept=True)
             if status.pending is not None:
-                snapshot = self._ingress.claim(status.pending)
-                event = Event(type=ProcessSignal[snapshot.kind], data={"process": snapshot.process})
-                with self._gate:
-                    if self._closed:
-                        raise Denied("closed")
-                    # Publication admitted. Stop cannot retract this listener snapshot.
-                self._bus.publish(event)
+                self._publish(self._ingress.claim(status.pending))
                 record.publisher = self._publisher
             return status.receive_id
+
+    def forward_child(self, source: Source, key: Observation, parent: Receipt,
+                      child: Receipt) -> BridgeReceipt:
+        """Publish once after this route confirmed the original parent."""
+        with self._operation():
+            _, record = self._ingress._delivery(source, key, accept=False)
+            pending = self._ingress._child_pending(record, parent, child)
+            if (record.publisher is not self._publisher
+                    or (parent is not record.ticket and parent.event_id not in record.published_children)):
+                raise Denied("unpublished parent")
+            if pending:
+                snapshot = self._ingress.claim(child)
+                self._ingress._child_pending(record, parent, child)  # recheck TTL after handoff
+                self._publish(snapshot)
+                record.published_children.add(child.event_id)
+            state = (Publication.PUBLISHED if child.event_id in record.published_children
+                     else Publication.UNKNOWN)
+            return BridgeReceipt(child.event_id, state)
+
+    def _publish(self, snapshot: Envelope) -> None:
+        event = Event(type=ProcessSignal[snapshot.kind], data={"process": snapshot.process})
+        with self._gate:
+            if self._closed:
+                raise Denied("closed")
+            # Publication admitted. Stop cannot retract this listener snapshot.
+        self._bus.publish(event)
 
     def stop(self) -> bool:
         """Revoke this session. Retry stop after an admitted call unwinds."""
