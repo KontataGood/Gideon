@@ -1168,9 +1168,8 @@ def test_pinned_preview_directory(tmp_path, case):
         os.close(directory)
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Win32 handle experiment only")
-@pytest.mark.parametrize("case", ["directory", "file", "both", "directory_link", "file_link"])
-def test_windows_preview_handles(tmp_path, case, capsys):
+@pytest.fixture
+def windows_pin():
     import ctypes as c
     from ctypes import wintypes as w
     from contextlib import contextmanager
@@ -1187,10 +1186,10 @@ def test_windows_preview_handles(tmp_path, case, capsys):
     close.restype = w.BOOL
 
     @contextmanager
-    def pin(path, directory):
-        # GENERIC_READ, FILE_SHARE_READ only, OPEN_EXISTING, OPEN_REPARSE_POINT.
+    def pin(path, directory, share=1):
+        # GENERIC_READ, default FILE_SHARE_READ, OPEN_EXISTING, OPEN_REPARSE_POINT.
         flags = 0x00200000 | (0x02000000 if directory else 0)  # BACKUP_SEMANTICS
-        handle = create(str(path), 0x80000000, 1, None, 3, flags, None)
+        handle = create(str(path), 0x80000000, share, None, 3, flags, None)
         if handle == w.HANDLE(-1).value:
             raise c.WinError(c.get_last_error())
         try:
@@ -1206,6 +1205,13 @@ def test_windows_preview_handles(tmp_path, case, capsys):
             if not close(handle):
                 raise c.WinError(c.get_last_error())
 
+    return pin
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 handle experiment only")
+@pytest.mark.parametrize("case", ["directory", "file", "both", "directory_link", "file_link"])
+def test_windows_preview_handles(tmp_path, case, capsys, windows_pin):
+    pin = windows_pin
     zone = tmp_path / "zone"
     target = zone / "preview.json"
     neighbor = tmp_path / "neighbor"
@@ -1255,3 +1261,65 @@ def test_windows_preview_handles(tmp_path, case, capsys):
     assert marker.read_bytes() == b"unchanged"
     with capsys.disabled():
         print(f"\nWin32 {case} rejected and released", flush=True)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 sharing matrix only")
+@pytest.mark.parametrize("directory_share,file_share,release", [
+    (0, 0, "none"), (0, 1, "none"), (0, 5, "none"),
+    (1, 0, "none"), (3, 0, "none"), (5, 0, "none"), (7, 0, "none"),
+    (1, 1, "file"), (3, 1, "file"), (5, 1, "file"), (7, 1, "file"),
+    (1, 1, "directory"),
+])
+def test_windows_share_matrix(tmp_path, windows_pin, capsys, directory_share, file_share, release):
+    from contextlib import ExitStack
+
+    root = tmp_path / "owned"
+    root.mkdir()
+    zone = root / "zone"
+    zone.mkdir()
+    marker = root / "neighbor"
+    marker.write_bytes(b"unchanged")
+    target, pending = zone / "preview.json", zone / "pending.json"
+    target.write_bytes(b"old")
+    pending.write_bytes(b"new")
+
+    def probe(step, guarded=False):
+        try:
+            pending.replace(target)
+        except OSError as exc:
+            code = exc.winerror
+        else:
+            code = 0
+        with capsys.disabled():
+            print(f"\nShareProbe d={directory_share} f={file_share} release={release} "
+                  f"step={step} code={code}", flush=True)
+        assert code in (5, 32) if guarded else code in (0, 5, 32)
+        assert target.read_bytes() == (b"old" if code else b"new")
+        assert pending.exists() == bool(code)
+        assert marker.read_bytes() == b"unchanged"
+        return code
+
+    # The outer directory stays pinned with share-read even in the control case.
+    with windows_pin(root, True):
+        with ExitStack() as directory, ExitStack() as file:
+            if directory_share:
+                directory.enter_context(windows_pin(zone, True, directory_share))
+            if file_share:
+                file.enter_context(windows_pin(target, False, file_share))
+            if release != "none":
+                probe("both", guarded=True)
+                if release == "file":
+                    file.close()
+                else:
+                    directory.close()
+            code = probe("sample", guarded=file_share == 1 and release != "file")
+            if not directory_share and not file_share:
+                assert code == 0
+        # Distinct control pair. Never retry the original operation.
+        control = zone / "control.json"
+        replacement = zone / "control-new.json"
+        control.write_bytes(b"before")
+        replacement.write_bytes(b"after")
+        replacement.replace(control)
+        assert control.read_bytes() == b"after"
+        assert marker.read_bytes() == b"unchanged"
