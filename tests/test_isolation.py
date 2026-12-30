@@ -518,8 +518,76 @@ def job_double(monkeypatch):
         assert isolation.confirm_exit(UID)
 
 
+@pytest.fixture
+def exit_trace(monkeypatch):
+    """One synthetic child per test. Keep only fixed stage and outcome codes."""
+    from collections import deque
+
+    events = deque(maxlen=16)
+    finish, wait = isolation._finish, isolation._wait
+    target, phase = None, "grace"
+
+    def record(operation, result):
+        events.append({"stage": phase, "operation": operation, "result": result})
+
+    def observe_wait(child, seconds):
+        if child is not target:
+            return wait(child, seconds)
+        try:
+            exited = wait(child, seconds)
+        except OSError:
+            record("wait", "error")
+            raise
+        record("wait", "exit" if exited else "timeout")
+        return exited
+
+    def observe_finish(child):
+        nonlocal target, phase
+        target = child
+        poll = child.poll
+
+        def observe_poll():
+            try:
+                code = poll()
+            except OSError:
+                record("poll", "error")
+                raise
+            record("poll", "running" if code is None else "exit")
+            return code
+
+        def observe_signal(action, send):
+            def signal():
+                nonlocal phase
+                phase = action
+                try:
+                    send()
+                except OSError:
+                    record("signal", "error")
+                    raise
+                record("signal", "sent")
+            return signal
+
+        monkeypatch.setattr(child, "poll", observe_poll)
+        for action in ("terminate", "kill"):
+            monkeypatch.setattr(child, action, observe_signal(action, getattr(child, action)))
+        try:
+            status = finish(child)
+        except (isolation.ChildExitUnconfirmed, OSError):
+            record("finish", "unconfirmed")
+            phase = "late"
+            raise
+        record("finish", "exit")
+        target = None
+        monkeypatch.setattr(child, "poll", poll)
+        return status
+
+    monkeypatch.setattr(isolation, "_finish", observe_finish)
+    monkeypatch.setattr(isolation, "_wait", observe_wait)
+    return events
+
+
 @pytest.mark.parametrize("exit_ms", [50, 51, 251, 751])
-def test_job_exit_after_denied_termination(job_double, exit_ms):
+def test_job_exit_after_denied_termination(job_double, exit_ms, exit_trace):
     """Virtual time advances only through waits on the owned process handle."""
     from gideon.ai._windows_job import _JobChild
 
@@ -547,6 +615,16 @@ def test_job_exit_after_denied_termination(job_double, exit_ms):
             assert isolation.confirm_exit(UID, budget=0.05)
         else:
             assert isolation._cleanup(child, UID) == ("grace" if exit_ms == 50 else "exited")
+        trace = [(e["stage"], e["operation"], e["result"]) for e in exit_trace]
+        assert ("grace", "wait", "timeout" if exit_ms > 50 else "exit") in trace
+        for stage, start, end in (("terminate", 50, 250), ("kill", 250, 750)):
+            if exit_ms > start:
+                assert (stage, "signal", "error") in trace
+                assert (stage, "wait", "timeout" if exit_ms > end else "exit") in trace
+        if exit_ms > 750:
+            assert ("kill", "finish", "unconfirmed") in trace
+            assert trace[-1] == ("late", "wait", "exit")
+        assert "synthetic" not in repr(exit_trace)
         assert elapsed == exit_ms
         assert api.win.TerminateProcess.call_count == int(exit_ms > 50) + int(exit_ms > 250)
         assert [call.args[0] for call in api.close.call_args_list] == ["process", "job"]
@@ -558,7 +636,7 @@ def test_job_exit_after_denied_termination(job_double, exit_ms):
         assert isolation.confirm_exit(UID)
 
 
-def test_late_job_exit_needs_confirmation_after_poll(job_double):
+def test_late_job_exit_needs_confirmation_after_poll(job_double, exit_trace):
     from gideon.ai._windows_job import _JobChild
 
     child = _JobChild()
@@ -571,6 +649,8 @@ def test_late_job_exit_needs_confirmation_after_poll(job_double):
     assert isolation.cleanup_pending(UID)
     job_double.win.WaitForSingleObject.return_value = 0
     assert child.poll() == 98  # previous teardown stopped here
+    assert {"stage": "terminate", "operation": "signal", "result": "sent"} in exit_trace
+    assert exit_trace[-1] == {"stage": "late", "operation": "poll", "result": "exit"}
     with pytest.raises(isolation.ProviderError, match="quarantined"):
         isolation.supervise_synthetic("cd" * 16, mode="echo", timeout=1, guarded=True)
     _confirm_tracked_exit(UID, object())
@@ -947,7 +1027,7 @@ def test_sdk_hold_requires_explicit_offline_mode(monkeypatch, options):
 
 @pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
 @pytest.mark.parametrize("cancel", [False, True, "after_exit"])
-def test_strict_host_native_echo(tracked, monkeypatch, cancel):
+def test_strict_host_native_echo(tracked, monkeypatch, cancel, exit_trace):
     from threading import Event
     from gideon.core import assistant
     from tests.test_assistant import FakePlatform
@@ -955,7 +1035,7 @@ def test_strict_host_native_echo(tracked, monkeypatch, cancel):
     _, children, _ = tracked
     entered, release = Event(), Event()
     wait, finish = isolation._wait, isolation._finish
-    completed, exits, waits = [], [], []
+    completed, exits = [], []
 
     def after_dispatch(child, seconds):
         if child.stdin.closed and not entered.is_set():
@@ -964,13 +1044,7 @@ def test_strict_host_native_echo(tracked, monkeypatch, cancel):
                 assert wait(child, 2)
             entered.set()
             assert release.wait(5)
-        try:
-            exited = wait(child, seconds)
-        except OSError as error:
-            waits.append((seconds, "error", getattr(error, "winerror", None)))
-            raise
-        waits.append((seconds, exited))
-        return exited
+        return wait(child, seconds)
 
     def observe_exit(child):
         status = finish(child)
@@ -994,11 +1068,12 @@ def test_strict_host_native_echo(tracked, monkeypatch, cancel):
             assert not exits
         release.set()
         reply, outcome = ticket.result(timeout=5)
-        assert (reply, outcome.reason) == ((None, "cancelled") if cancel else ("ok", "ok")), waits
+        assert (reply, outcome.reason) == ((None, "cancelled") if cancel else ("ok", "ok")), exit_trace
         assert app.stop(timeout=3)
     finally:
         release.set()
-        assert app.stop(timeout=5)
+        assert app.stop(timeout=5), exit_trace
+    assert exit_trace[-1]["operation"] == "finish" and exit_trace[-1]["result"] == "exit"
     child = children[ticket.request_id]
     assert child.poll() is not None
     assert completed == [(child, child.poll())]
