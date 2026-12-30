@@ -984,3 +984,25 @@ def test_maximum_preview_retention_and_sample(capsys):
             assert evaluate_current(repo, selected, event).status is EvaluationStatus.SELECTION_CONFLICT
     with capsys.disabled():
         print(f"\nPreview sample 100 evaluations: {elapsed / 1e6:.3f} ms", flush=True)
+
+
+def test_explicit_fragment_to_set_is_stricter_than_single_preview(rule):
+    # A host supplies the set ID, never inferred from the Autom Task name.
+    rule["enabled"] = False
+    source = encode(rule)
+    candidate = PreviewEntry("chosen", parse_process_started(source))
+    wire = encode_preview_set((candidate,))
+    assert decode_preview_set(wire) == (candidate,)
+    assert not candidate.preview.enabled
+    repo = PreviewRepository(wire)
+    before = repo.snapshot()
+
+    unsupported = encode(dict(rule, name="Demo: second"))
+    second = PreviewEntry("second", parse_process_started(unsupported))
+    assert decode_preview(encode_preview(second.preview)) == second.preview
+    with pytest.raises(ValueError):
+        repo.replace(encode_preview_set((candidate, second)), expected_revision=0)
+    assert repo.snapshot() is before
+    assert unsupported == encode(dict(rule, name="Demo: second"))
+    with pytest.raises(ValueError):
+        parse_process_started(encode({"rules": [rule]}))
