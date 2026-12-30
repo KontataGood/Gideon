@@ -5,7 +5,7 @@ from typing import NamedTuple
 
 from gideon.core.event import Event
 from gideon.core.ingress_bridge import ProcessSignal
-from gideon.core.preview_repository import PreviewSnapshot
+from gideon.core.preview_repository import PreviewRepository, PreviewSnapshot
 from gideon.core.rule_preview import decode_preview_set, encode_preview_set
 
 
@@ -15,6 +15,7 @@ class EvaluationStatus(Enum):
     INVALID_EVENT = "invalid_event"
     INVALID_RULES = "invalid_rules"
     INVALID_REVISION = "invalid_revision"
+    SELECTION_CONFLICT = "selection_conflict"
     REVISION_CONFLICT = "revision_conflict"
 
 
@@ -70,3 +71,14 @@ def evaluate_snapshot(snapshot: PreviewSnapshot, event: Event, *,
         return SnapshotEvaluation(revision, EvaluationStatus.INVALID_RULES)
     result = evaluate_preview(raw, event)
     return SnapshotEvaluation(revision, result.status, result.matched_ids)
+
+
+def evaluate_current(repository: PreviewRepository, selected: PreviewSnapshot,
+                     event: Event) -> SnapshotEvaluation:
+    """Require the exact in-memory snapshot current at the locked read."""
+    if type(repository) is not PreviewRepository or type(selected) is not PreviewSnapshot:
+        return SnapshotEvaluation(None, EvaluationStatus.SELECTION_CONFLICT)
+    current = repository.snapshot()
+    if selected is not current:
+        return SnapshotEvaluation(current.revision, EvaluationStatus.SELECTION_CONFLICT)
+    return evaluate_snapshot(current, event, expected_revision=current.revision)

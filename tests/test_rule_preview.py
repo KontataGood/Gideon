@@ -6,7 +6,8 @@ import pytest
 from gideon.core.event import Event
 from gideon.core.ingress_bridge import ProcessSignal
 from gideon.core.rule_evaluation import (
-    Evaluation, EvaluationStatus, SnapshotEvaluation, evaluate_preview, evaluate_snapshot,
+    Evaluation, EvaluationStatus, SnapshotEvaluation, evaluate_current,
+    evaluate_preview, evaluate_snapshot,
 )
 from gideon.core.preview_repository import (
     AddRule, DeleteRule, PreviewRepository, PreviewSnapshot, ReplaceRule, RevisionConflict,
@@ -916,3 +917,35 @@ def test_snapshot_contract_limits_and_redaction(caplog):
         bad = Event(kind, {"unexpected": "marker"})
         assert evaluate_snapshot(selected, bad, expected_revision=3) == SnapshotEvaluation(3, status)
     assert "private" not in caplog.text and "marker" not in caplog.text
+
+
+def test_current_selection_rejects_equal_revision_from_another_source():
+    event = Event(ProcessSignal.PROCESS_STARTED, {"process": "demo.exe"})
+    raw = encode_preview_set((PreviewEntry("match", ProcessStartedPreview("demo", "demo.exe", True)),))
+    origin = PreviewRepository(raw)
+    selected = origin.snapshot()
+    other = PreviewRepository(encode_preview_set(entries(1)))
+    # A numeric expectation alone accepts a different source and different result.
+    assert evaluate_snapshot(other.snapshot(), event, expected_revision=selected.revision) == (
+        SnapshotEvaluation(0, EvaluationStatus.EVALUATED))
+    conflict = SnapshotEvaluation(0, EvaluationStatus.SELECTION_CONFLICT)
+    assert evaluate_current(origin, other.snapshot(), event) == conflict
+    recreated = PreviewRepository(raw)
+    assert recreated.snapshot() == selected
+    assert evaluate_current(recreated, selected, event) == conflict
+    assert evaluate_current(origin, PreviewSnapshot(*selected), event) == conflict
+    assert evaluate_current(origin, selected, event) == SnapshotEvaluation(
+        0, EvaluationStatus.EVALUATED, ("match",))
+
+
+def test_current_selection_requires_reselection_after_identical_replace():
+    raw = encode_preview_set(entries(1))
+    repo = PreviewRepository(raw)
+    old = repo.snapshot()
+    fresh = repo.replace(raw, expected_revision=0)
+    event = Event(ProcessSignal.PROCESS_STARTED, {"process": "demo.exe"})
+    assert evaluate_current(repo, old, object()) == SnapshotEvaluation(
+        1, EvaluationStatus.SELECTION_CONFLICT)
+    assert evaluate_current(repo, fresh, event) == SnapshotEvaluation(1, EvaluationStatus.EVALUATED)
+    assert evaluate_current(object(), fresh, event) == SnapshotEvaluation(
+        None, EvaluationStatus.SELECTION_CONFLICT)
