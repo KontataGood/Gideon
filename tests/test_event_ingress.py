@@ -402,3 +402,71 @@ def test_receipt_contention_is_local_and_does_not_extend_ttl(host, phase):
     assert ingress.stop()
     assert other.claim(peer.pending).receive_id == peer.receive_id
     assert other.stop()
+
+
+def test_child_lineage_branches_and_independent_expiry():
+    source, clock = Source(), Mock(return_value=100)
+    ingress = EventIngress(source, Kind, clock=clock, capacity=2, ttl_ns=10, allow_children=True)
+    host = ingress, source, clock
+
+    def child(key, parent, name, kind=Kind.PROCESS_STOPPED, actor=source):
+        return ingress.append_child(actor, key, parent, kind, "ProcessWatcher", {"process": name})
+
+    a = prepare(host)
+    root = ingress.deliver(source, a).pending
+    with pytest.raises(Denied, match="unclaimed"):
+        child(a, root, "demo")
+    ingress.claim(root)
+    clock.return_value = 103
+    b = prepare(host)
+    other = ingress.deliver(source, b).pending
+    ingress.claim(other)
+    for forged in (other, replace(root)):
+        with pytest.raises(Denied, match="cause"):
+            child(a, forged, "demo")
+    with pytest.raises(Denied, match="source"):
+        child(a, root, "demo", actor=Source())
+    left = child(a, root, "demo")
+    right = child(a, root, "right")
+    peer = child(b, other, "demo")
+    assert len({root.event_id, left.event_id, right.event_id, other.event_id, peer.event_id}) == 5
+    with pytest.raises(Denied, match="full"):
+        child(a, root, "overflow")
+    event = ingress.claim(left)
+    assert (event.receive_id, event.correlation_id, event.received_ns) == (
+        left.event_id, root.root_id, 103)
+    assert left.cause_id == root.event_id
+    ingress.claim(right)
+    with pytest.raises(Denied, match="repeat"):
+        child(a, left, "demo", Kind.PROCESS_STARTED)
+    with pytest.raises(Denied, match="repeat"):
+        child(a, right, "demo")
+    leaf = child(a, left, "leaf")
+    assert leaf.cause_id == left.event_id and leaf.root_id == root.root_id
+    ingress.claim(leaf)
+    with pytest.raises(Denied, match="depth"):
+        child(a, leaf, "deep")
+    with pytest.raises(Denied, match="budget"):
+        child(a, right, "fifth")
+    clock.return_value = 110
+    with pytest.raises(Denied, match="inactive"):
+        child(a, root, "late")
+    assert ingress.claim(peer).correlation_id == other.root_id
+    pending = child(b, peer, "leaf")
+    clock.return_value = 113
+    with pytest.raises(Denied, match="inactive"):
+        ingress.claim(pending)
+    assert ingress.take() is None
+    assert not ingress._accepted
+    assert ingress.stop()
+
+
+def test_children_require_explicit_opt_in(host):
+    ingress, source, _ = host
+    key = prepare(host)
+    root = ingress.deliver(source, key).pending
+    ingress.claim(root)
+    with pytest.raises(Denied, match="inactive"):
+        ingress.append_child(source, key, root, Kind.PROCESS_STOPPED, "ProcessWatcher",
+                             {"process": "demo"})
+    assert ingress.take() is None
