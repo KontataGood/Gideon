@@ -609,3 +609,61 @@ def test_preview_edit_lost_ack_and_inflight_evaluation(monkeypatch):
     assert selected.revision == 8 and selected.entries == edited.entries
     assert not base.entries[0].preview.enabled
     slot.compare_exchange.assert_called_once_with((7, encode_preview_set(base.entries)), (8, candidate))
+
+
+@pytest.fixture
+def sqlite_slots(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from tests._preview_sqlite import SQLiteSlot
+
+    path = tmp_path / "synthetic.sqlite"
+    with closing(sqlite3.connect(path)) as a, closing(sqlite3.connect(path)) as b:
+        first, second = SQLiteSlot(a), SQLiteSlot(b)
+        first.initialize(encode_preview_set(entries(1)))
+        yield first, second
+
+
+def test_sqlite_exact_bytes_and_revision(sqlite_slots):
+    first, second = sqlite_slots
+    rev, raw = first.read()
+    assert not first.compare_exchange((rev, raw + b" "), (1, raw))
+    assert second.read() == (0, raw)
+    assert second.compare_exchange((0, raw), (1, raw))
+    assert not first.compare_exchange((0, raw), (1, encode_preview_set(entries(2))))
+    assert first.read() == (1, raw)
+
+
+def test_sqlite_competing_client_commits_between_read_and_cas(sqlite_slots, monkeypatch):
+    first, second = sqlite_slots
+    commit = first.compare_exchange
+    winner = encode_preview_set(entries(3))
+
+    def interleave(expected, replacement):
+        StoredPreviews(second).replace(winner, expected_revision=0)
+        return commit(expected, replacement)
+
+    monkeypatch.setattr(first, "compare_exchange", interleave)
+    with pytest.raises(RevisionConflict):
+        StoredPreviews(first).replace(encode_preview_set(entries(2)), expected_revision=0)
+    assert first.read() == second.read() == (1, winner)
+
+
+def test_sqlite_rollback_after_update(sqlite_slots):
+    first, second = sqlite_slots
+    before = first.read()
+    # FAIL preserves the changed row inside the transaction until rollback.
+    first.db.execute("""
+        CREATE TEMP TRIGGER fail_after_update AFTER UPDATE ON preview
+        BEGIN SELECT RAISE(FAIL, 'synthetic'); END
+    """)
+    changes = first.db.total_changes
+    candidate = encode_preview_set(entries(2))
+    with pytest.raises(UnconfirmedWrite) as error:
+        StoredPreviews(first).replace(candidate, expected_revision=0)
+    assert first.db.total_changes == changes + 1
+    assert not first.db.in_transaction
+    assert first.read() == second.read() == before
+    assert error.value.reconcile().state is SlotState.PREVIOUS
+    StoredPreviews(second).replace(candidate, expected_revision=0)
+    assert first.read() == (1, candidate)
