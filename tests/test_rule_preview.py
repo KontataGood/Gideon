@@ -1588,3 +1588,62 @@ def test_preview_owner_process_lock(tmp_path, shutdown, capsys):
     assert path.read_bytes() == b"L"
     with capsys.disabled():
         print(f"\nOwnerLock {shutdown} busy={busy.value.errno} path={result}", flush=True)
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native owner lock")
+def test_preview_owner_handoff_cas(tmp_path):
+    import errno
+    import multiprocessing
+    from tests._preview_location import commit_under_lease, lock_identity, owned_slot
+
+    ctx = multiprocessing.get_context("spawn")
+    root = tmp_path / "owned"
+    root.mkdir(mode=0o700)
+    info = root.lstat()
+    with (root / "preview.lock").open("xb") as stream:
+        stream.write(b"L")
+        identity = lock_identity(stream)
+    old, new, stale = (encode_preview_set(entries(n)) for n in (1, 2, 3))
+    initial = bytes(8) + old
+    memory = None
+    if sys.platform == "linux":
+        (root / "preview.bin").write_bytes(initial)
+    else:
+        memory = ctx.RawArray("B", initial.ljust(8200, b"\0"))
+    args = root, (info.st_dev, info.st_ino), identity, memory
+    with owned_slot(*args) as reader:
+        assert reader.read() == (0, old)
+    parent, child = ctx.Pipe()
+    worker = ctx.Process(target=commit_under_lease, args=(args, new, child))
+    with parent, child:
+        worker.start()
+        try:
+            child.close()
+            for stage in (b"held", b"committed"):
+                assert parent.poll(10) and parent.recv_bytes(16) == stage
+                with pytest.raises(OSError) as denied:
+                    with owned_slot(*args):
+                        pytest.fail("Second writer admitted")
+                assert denied.value.errno in (errno.EAGAIN, errno.EACCES)
+                parent.send_bytes(b"next")
+            worker.join(5)
+            assert worker.exitcode == 0
+        finally:
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(2)
+            if worker.is_alive():
+                worker.kill()
+                worker.join(2)
+            assert not worker.is_alive()
+            worker.close()
+
+    with owned_slot(*args) as slot:
+        successor = StoredPreviews(slot)
+        assert successor.snapshot() == PreviewSnapshot(1, entries(2))
+        assert slot.compare_exchange((0, old), (1, stale)) is False
+        with pytest.raises(RevisionConflict):
+            successor.replace(stale, expected_revision=0)
+        assert slot.read() == (1, new)
+    with pytest.raises(PermissionError):
+        successor.snapshot()
