@@ -748,3 +748,76 @@ def test_root_handoff_rechecks_admission(host, monkeypatch, boundary):
         assert not seen
     finally:
         assert bridge.stop()
+
+
+@pytest.mark.parametrize("boundary", ["expiry", "ingress_stop"])
+def test_child_handoff_rechecks_admission(monkeypatch, boundary):
+    from gideon.core.event_bus import EventBus
+    from gideon.core.ingress_bridge import BridgeReceipt, IngressBridge, Publication
+
+    source, clock = Source(), Mock(return_value=100)
+    ingress = EventIngress(source, Kind, clock=clock, capacity=2, ttl_ns=10, allow_children=True)
+    bus, seen = EventBus(), []
+    bus.subscribe_all(lambda event: seen.append(event.data["process"]))
+    bridge = IngressBridge(ingress, bus)
+    try:
+        key = prepare((ingress, source, clock))
+        root = ingress.deliver(source, key).pending
+        bridge.forward(source, key)
+        receipt = bridge.receipt(source, key)
+        clock.return_value = 109
+        child = ingress.append_child(source, key, root, Kind.PROCESS_STOPPED,
+                                     "ProcessWatcher", {"process": "first"})
+
+        def forward():
+            return bridge.forward_child(source, key, root, child)
+
+        with paused_after(monkeypatch, ingress, "claim", forward) as active:
+            if boundary == "expiry":
+                clock.return_value = 110  # original root expires, child is only one tick old
+            else:
+                assert ingress.stop()
+        with pytest.raises(Denied):
+            active.result(timeout=2)
+        with pytest.raises(Denied):
+            forward()
+        with pytest.raises(Denied):
+            bridge.receipt(source, key)
+        assert receipt == BridgeReceipt(root.event_id, Publication.PUBLISHED)
+        assert seen == ["demo"]
+    finally:
+        assert bridge.stop()
+
+
+def test_child_stop_waits_for_admitted_listener(family):
+    from gideon.core.event_bus import EventBus
+    from gideon.core.ingress_bridge import BridgeReceipt, IngressBridge, Publication
+
+    ingress, source, root, child = family
+    bus, seen = EventBus(), []
+    bridge = IngressBridge(ingress, bus)
+    key, parent = root()
+    bridge.forward(source, key)
+    first = child(key, parent, "first")
+    entered, release = Signal(), Signal()
+
+    def listen(event):
+        seen.append(event.data["process"])
+        entered.set()
+        assert release.wait(5)
+
+    bus.subscribe_all(listen)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        active = pool.submit(bridge.forward_child, source, key, parent, first)
+        try:
+            assert entered.wait(2)
+            assert bridge.stop() is False
+            assert bridge.stop() is False
+            assert not active.done()
+        finally:
+            release.set()
+        assert active.result(timeout=2) == BridgeReceipt(first.event_id, Publication.PUBLISHED)
+    assert bridge.stop() is True
+    with pytest.raises(Denied, match="closed"):
+        bridge.forward_child(source, key, parent, first)
+    assert seen == ["first"]
