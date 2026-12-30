@@ -3,6 +3,9 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
+from gideon.core.event import Event
+from gideon.core.ingress_bridge import ProcessSignal
+from gideon.core.rule_evaluation import Evaluation, EvaluationStatus, evaluate_preview
 from gideon.core.preview_repository import (
     PreviewRepository, RevisionConflict, SlotState, StoredPreviews, UnconfirmedWrite,
 )
@@ -419,3 +422,63 @@ def test_explicit_reconciliation_never_replays_or_installs(observed):
     assert slot.read.call_count == 2
     slot.compare_exchange.assert_called_once_with((4, old), (5, new))
     assert live.snapshot() is before
+
+
+def test_bridge_preview_matches_enabled_exact_rules_in_source_order():
+    from gideon.core.event_bus import EventBus
+    from gideon.core.event_ingress import EventIngress, Source
+    from gideon.core.ingress_bridge import IngressBridge
+
+    raw = encode_preview_set(tuple(
+        PreviewEntry(uid, ProcessStartedPreview("demo", name, enabled))
+        for uid, name, enabled in [
+            ("z", "demo", True), ("off", "demo", False),
+            ("case", "Demo", True), ("a", "demo", True),
+        ]
+    ))
+    results = []
+    source, bus = Source(), EventBus()
+    ingress = EventIngress(source, ProcessSignal, clock=lambda: 1, capacity=1, ttl_ns=5)
+    bridge = IngressBridge(ingress, bus)
+    bus.subscribe_all(lambda event: results.append(evaluate_preview(raw, event)))
+    try:
+        key = ingress.prepare(source, ProcessSignal.PROCESS_STARTED, "ProcessWatcher",
+                              {"process": "demo"})
+        uid = bridge.forward(source, key)
+        assert bridge.forward(source, key) == uid
+        assert results == [Evaluation(EvaluationStatus.EVALUATED, ("z", "a"))]
+    finally:
+        assert bridge.stop()
+
+
+def test_preview_empty_match_is_distinct_from_unsupported_event():
+    raw = encode_preview_set(entries(1))
+    data = {"process": "demo.exe"}
+    assert evaluate_preview(raw, Event(ProcessSignal.PROCESS_STARTED, data)) == Evaluation(
+        EvaluationStatus.EVALUATED)
+    for kind in (ProcessSignal.PROCESS_STOPPED, "PROCESS_STARTED", None):
+        assert evaluate_preview(raw, Event(kind, data)) == Evaluation(
+            EvaluationStatus.UNSUPPORTED_EVENT)
+
+
+@pytest.mark.parametrize("data", [
+    {}, {"process": "demo", "extra": True}, {"process": 1}, {"process": " "},
+    {"process": "я" * 128}, {"process": "\ud800"},
+])
+def test_preview_bad_event(data):
+    event = Event(ProcessSignal.PROCESS_STARTED, data)
+    assert evaluate_preview(encode_preview_set(entries(1)), event) == Evaluation(
+        EvaluationStatus.INVALID_EVENT)
+
+
+def test_preview_bounded_results_and_no_partial_match():
+    rules = tuple(PreviewEntry(f"r{i}", ProcessStartedPreview("demo", "demo", True))
+                  for i in range(16))
+    event = Event(ProcessSignal.PROCESS_STARTED, {"process": "demo"})
+    raw = encode_preview_set(rules)
+    expected = Evaluation(EvaluationStatus.EVALUATED, tuple(rule.id for rule in rules))
+    assert evaluate_preview(raw, event) == evaluate_preview(raw, event) == expected
+    bad = json.loads(raw)
+    bad["rules"][-1]["preview"]["actions"] = []
+    for invalid in (encode(bad), raw.ljust(8193)):
+        assert evaluate_preview(invalid, event) == Evaluation(EvaluationStatus.INVALID_RULES)
