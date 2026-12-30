@@ -1166,3 +1166,92 @@ def test_pinned_preview_directory(tmp_path, case):
         assert sentinel.read_bytes() == b"untouched"
     finally:
         os.close(directory)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 handle experiment only")
+@pytest.mark.parametrize("case", ["directory", "file", "both", "directory_link", "file_link"])
+def test_windows_preview_handles(tmp_path, case, capsys):
+    import ctypes as c
+    from ctypes import wintypes as w
+    from contextlib import contextmanager
+
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (w.LPCWSTR, w.DWORD, w.DWORD, c.c_void_p, w.DWORD, w.DWORD, w.HANDLE)
+    create.restype = w.HANDLE
+    info = kernel.GetFileInformationByHandleEx
+    info.argtypes = (w.HANDLE, c.c_int, c.c_void_p, w.DWORD)
+    info.restype = w.BOOL
+    close = kernel.CloseHandle
+    close.argtypes = (w.HANDLE,)
+    close.restype = w.BOOL
+
+    @contextmanager
+    def pin(path, directory):
+        # GENERIC_READ, FILE_SHARE_READ only, OPEN_EXISTING, OPEN_REPARSE_POINT.
+        flags = 0x00200000 | (0x02000000 if directory else 0)  # BACKUP_SEMANTICS
+        handle = create(str(path), 0x80000000, 1, None, 3, flags, None)
+        if handle == w.HANDLE(-1).value:
+            raise c.WinError(c.get_last_error())
+        try:
+            attributes = (w.DWORD * 2)()  # FileAttributeTagInfo
+            if not info(handle, 9, attributes, c.sizeof(attributes)):
+                raise c.WinError(c.get_last_error())
+            if attributes[0] & 0x400:
+                raise ValueError("Reparse point")
+            if bool(attributes[0] & 0x10) != directory:
+                raise ValueError("Unexpected object")
+            yield
+        finally:
+            if not close(handle):
+                raise c.WinError(c.get_last_error())
+
+    zone = tmp_path / "zone"
+    target = zone / "preview.json"
+    neighbor = tmp_path / "neighbor"
+    neighbor.mkdir()
+    marker = neighbor / "preview.json"
+    marker.write_bytes(b"unchanged")
+    if case != "directory_link":
+        zone.mkdir()
+    if case.endswith("_link"):
+        directory = case == "directory_link"
+        link = zone if directory else target
+        try:
+            link.symlink_to(neighbor if directory else marker, target_is_directory=directory)
+        except OSError as error:
+            if error.winerror not in (50, 1314):
+                raise
+            with capsys.disabled():
+                print(f"\nWin32 {case} unavailable {error.winerror}", flush=True)
+            pytest.skip("No unprivileged symlink support")
+        with pytest.raises(ValueError, match="Reparse point"):
+            with pin(link, directory):
+                pytest.fail("Link admitted")
+        if directory:
+            link.rmdir()
+        else:
+            link.unlink()
+    elif case == "directory":
+        moved = tmp_path / "moved"
+        with pin(zone, True):
+            with pytest.raises(OSError) as denied:
+                zone.rename(moved)
+            assert denied.value.winerror in (5, 32)
+        zone.rename(moved)
+    else:
+        pending = zone / "pending.json"
+        target.write_bytes(b"old")
+        pending.write_bytes(b"new")
+        from contextlib import nullcontext
+        with pin(zone, True) if case == "both" else nullcontext():
+            with pin(target, False):
+                with pytest.raises(OSError) as denied:
+                    pending.replace(target)
+                assert denied.value.winerror in (5, 32)
+            assert target.read_bytes() == b"old"
+        pending.replace(target)
+        assert target.read_bytes() == b"new"
+    assert marker.read_bytes() == b"unchanged"
+    with capsys.disabled():
+        print(f"\nWin32 {case} rejected and released", flush=True)
