@@ -549,3 +549,63 @@ def test_edit_checks_total_bytes_before_commit():
     with pytest.raises(ValueError, match="Oversized"):
         repo.edit(AddRule("extra", large), expected_revision=0)
     assert repo.snapshot() is before
+
+
+def test_preview_edit_lost_ack_and_inflight_evaluation(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event as Signal
+    from unittest.mock import Mock
+    from gideon.core import rule_evaluation
+
+    slot = Mock()
+    slot.read.return_value = (7, encode_preview_set(entries(1)))
+    saved = StoredPreviews(slot)
+    base = saved.snapshot()
+    drafts = PreviewRepository(encode_preview_set(base.entries))
+    edited = drafts.edit(SetEnabled("item-0", True), expected_revision=0)
+    candidate = encode_preview_set(edited.entries)
+
+    def commit_then_lose_ack(expected, replacement):
+        assert expected == slot.read.return_value
+        slot.read.return_value = replacement
+        raise OSError("synthetic lost acknowledgement")
+
+    slot.compare_exchange.side_effect = commit_then_lose_ack
+    with pytest.raises(UnconfirmedWrite) as error:
+        saved.replace(candidate, expected_revision=base.revision)
+    check = error.value.reconcile()
+    assert check.state is SlotState.EXPECTED
+    selected = check.snapshot
+    assert selected.revision == 8 and selected.entries == edited.entries
+    assert drafts.snapshot() is edited and edited.revision == 1
+
+    event = Event(ProcessSignal.PROCESS_STARTED, {"process": "demo.exe"})
+    entered, release = Signal(), Signal()
+
+    def hold_decoded(raw):
+        decoded = decode_preview_set(raw)
+        entered.set()
+        assert release.wait(5)
+        return decoded
+
+    def evaluate(snapshot):
+        result = evaluate_preview(encode_preview_set(snapshot.entries), event)
+        return snapshot.revision, result
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(rule_evaluation, "decode_preview_set", hold_decoded)
+        active = pool.submit(evaluate, selected)
+        try:
+            assert entered.wait(2)
+            newer = drafts.edit(SetEnabled("item-0", False), expected_revision=edited.revision)
+            # A separate writer advances the slot while the selected bytes are in use.
+            slot.read.return_value = (9, encode_preview_set(newer.entries))
+        finally:
+            release.set()
+        assert active.result(timeout=2) == (8, Evaluation(EvaluationStatus.EVALUATED, ("item-0",)))
+
+    assert evaluate(newer) == (2, Evaluation(EvaluationStatus.EVALUATED))
+    assert evaluate(saved.snapshot()) == (9, Evaluation(EvaluationStatus.EVALUATED))
+    assert selected.revision == 8 and selected.entries == edited.entries
+    assert not base.entries[0].preview.enabled
+    slot.compare_exchange.assert_called_once_with((7, encode_preview_set(base.entries)), (8, candidate))
