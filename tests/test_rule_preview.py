@@ -1006,3 +1006,61 @@ def test_explicit_fragment_to_set_is_stricter_than_single_preview(rule):
     assert unsupported == encode(dict(rule, name="Demo: second"))
     with pytest.raises(ValueError):
         parse_process_started(encode({"rules": [rule]}))
+
+
+def test_owned_sqlite_memory_image(capsys):
+    """Only images created below, never an importer for external SQLite data."""
+    import sqlite3
+    import sys
+    from contextlib import closing
+    from tests._preview_sqlite import SQLiteSlot
+
+    page = 4096
+    limit = 8 * page
+
+    def read_candidate(image):
+        if (type(image) is not bytes or not page <= len(image) <= limit
+                or len(image) % page or image[:16] != b"SQLite format 3\x00"
+                or image[16:20] != b"\x10\x00\x01\x01"
+                or int.from_bytes(image[28:32], "big") * page != len(image)):
+            raise ValueError("Invalid fixture image")
+        with closing(sqlite3.connect(":memory:")) as candidate:
+            candidate.deserialize(image)
+            candidate.execute("PRAGMA temp_store=MEMORY")
+            candidate.execute("PRAGMA query_only=ON")
+            candidate.execute("PRAGMA trusted_schema=OFF")
+            return SQLiteSlot(candidate).read()
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("PRAGMA page_size=4096")
+        db.execute("PRAGMA temp_store=MEMORY")
+        assert db.execute("PRAGMA max_page_count=8").fetchone() == (8,)
+        slot = SQLiteSlot(db)
+        old = encode_preview_set(entries(1))
+        new = encode_preview_set(entries(16))
+        slot.initialize(old)
+        assert slot.compare_exchange((0, old), (1, new))
+        assert not db.in_transaction
+        image = db.serialize()
+        assert read_candidate(image) == (1, new)
+        with capsys.disabled():
+            print(f"\nSQLite memory {sys.version.split()[0]} SQLite {sqlite3.sqlite_version} "
+                  f"image={len(image)} revision=1", flush=True)
+
+        with closing(sqlite3.connect(":memory:")) as bad:
+            bad.execute("PRAGMA page_size=4096")
+            SQLiteSlot(bad).initialize(old)
+            with bad:
+                bad.execute("UPDATE preview SET payload=?", (b"{}",))
+            invalid_json = bad.serialize()
+            bad.execute("PRAGMA user_version=2")
+            wrong_version = bad.serialize()
+        for invalid in (b"", image[:-page], b"!" + image[1:], bytes(limit + 1)):
+            with pytest.raises(ValueError, match="Invalid fixture image"):
+                read_candidate(invalid)
+        with pytest.raises(ValueError, match="Unsupported preview schema"):
+            read_candidate(wrong_version)
+        with pytest.raises(ValueError) as error:
+            read_candidate(invalid_json)
+        assert str(error.value) != "Invalid fixture image"
+        assert slot.read() == (1, new)
