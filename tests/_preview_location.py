@@ -165,3 +165,17 @@ def commit_under_lease(args, raw, channel):
                 raise RuntimeError("Missing fixture acknowledgement")
             if stage == b"held":
                 StoredPreviews(slot).replace(raw, expected_revision=0)
+
+
+def expect_busy_owner(root, expected):
+    """Spawn target: try the known lock once, never touch the data file."""
+    import errno
+
+    with (root / "preview.lock").open("r+b", buffering=0) as stream:
+        try:
+            acquire_once(stream, expected)
+        except OSError as error:
+            if error.errno in (errno.EACCES, errno.EAGAIN):
+                return
+            raise
+        raise AssertionError("Concurrent owner admitted")
