@@ -1419,3 +1419,57 @@ def test_import_single_rejects_incompatible_or_overflowing_candidate(rule):
         with pytest.raises(ValueError):
             repo.import_single(source, entry_id=identifier, expected_revision=0)
         assert repo.snapshot() is before
+
+
+def test_import_set_keeps_ids_order_and_existing_flags_in_one_revision():
+    enabled = ProcessStartedPreview("Same", "demo", True)
+    disabled = ProcessStartedPreview("Same", "demo", False)
+    base = (PreviewEntry("original", enabled),)
+    incoming = (PreviewEntry("z", enabled), PreviewEntry("a", disabled))
+    raw = encode_preview_set(incoming)
+    repo = PreviewRepository(encode_preview_set(base))
+    added = repo.import_set(raw, expected_revision=0)
+    assert added == PreviewSnapshot(1, base + (
+        PreviewEntry("z", disabled), PreviewEntry("a", disabled)))
+    assert decode_preview_set(raw) == incoming
+    event = Event(ProcessSignal.PROCESS_STARTED, {"process": "demo"})
+    assert evaluate_current(repo, added, event).matched_ids == ("original",)
+    with pytest.raises(RevisionConflict):
+        repo.import_set(raw, expected_revision=0)
+    with pytest.raises(ValueError):
+        repo.import_set(raw, expected_revision=1)
+    assert repo.snapshot() is added
+
+
+def test_import_set_rejects_whole_batch_on_late_collision_or_overflow():
+    rule = ProcessStartedPreview("Example", "demo", True)
+    pair = (PreviewEntry("fresh", rule), PreviewEntry("last", rule))
+    large = ProcessStartedPreview("x" * 230, "y" * 230, True)
+    heavy = tuple(PreviewEntry(f"r{i}", large) for i in range(15))
+    for base, raw in (
+        (entries(1), b'{"version":1,"rules":['),
+        (entries(1), encode_preview(rule)),
+        (entries(1), encode_preview_set((pair[0], PreviewEntry("item-0", rule)))),
+        (entries(15), encode_preview_set(pair)),
+        (heavy[:13], encode_preview_set(heavy[13:])),
+    ):
+        repo = PreviewRepository(encode_preview_set(base))
+        before = repo.snapshot()
+        with pytest.raises(ValueError):
+            repo.import_set(raw, expected_revision=0)
+        assert repo.snapshot() is before
+
+
+def test_import_set_rechecks_revision_at_commit(monkeypatch):
+    repo = PreviewRepository(encode_preview_set(entries(1)))
+    commit = repo.replace
+    winner = encode_preview_set(entries(2))
+
+    def interleave(raw, *, expected_revision):
+        commit(winner, expected_revision=0)
+        return commit(raw, expected_revision=expected_revision)
+
+    monkeypatch.setattr(repo, "replace", interleave)
+    with pytest.raises(RevisionConflict):
+        repo.import_set(encode_preview_set(entries(4)[2:]), expected_revision=0)
+    assert repo.snapshot() == PreviewSnapshot(1, entries(2))

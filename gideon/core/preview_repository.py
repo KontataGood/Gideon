@@ -81,6 +81,19 @@ class PreviewRepository:
         candidate = replace(decode_preview(raw), enabled=False)
         return self.edit(AddRule(entry_id, candidate), expected_revision=expected_revision)
 
+    def import_set(self, raw: bytes, *, expected_revision: int) -> PreviewSnapshot:
+        """Append a complete disabled Gideon v1 set in one revision."""
+        _validate_revision(expected_revision)
+        base = self.snapshot()
+        if base.revision != expected_revision:
+            raise RevisionConflict("Preview revision changed")
+        additions = tuple(
+            PreviewEntry(entry.id, replace(entry.preview, enabled=False))
+            for entry in decode_preview_set(raw)
+        )
+        combined = encode_preview_set(base.entries + additions)
+        return self.replace(combined, expected_revision=expected_revision)
+
     def edit(self, change: RuleEdit, *, expected_revision: int) -> PreviewSnapshot:
         _validate_revision(expected_revision)
         base = self.snapshot()
