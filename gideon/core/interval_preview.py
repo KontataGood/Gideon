@@ -86,3 +86,65 @@ class SessionPreview:
         step = self._cursor.advance(now_ns)
         self._cursor = step.cursor
         return IntervalSample(step.latest_ns, step.skipped)
+
+
+class StagedPreview:
+    """One sequential owner. Keep at most one unissued interval sample."""
+
+    def __init__(self, period_ns: int):
+        self._preview = SessionPreview(period_ns)
+        self._revision = 0
+        self._session = None
+        self._pending: tuple[object, IntervalSample] | None = None
+
+    @property
+    def revision(self) -> int:
+        return self._revision
+
+    def begin(self, *, base_ns: int, expected_revision: int) -> object:
+        self._check_revision(expected_revision)
+        self._session = self._preview.begin(base_ns=base_ns)
+        return self._session
+
+    def _check_revision(self, expected: int) -> None:
+        if type(expected) is not int or expected < 0:
+            raise ValueError("Invalid revision")
+        if expected != self._revision:
+            raise RuntimeError("Revision conflict")
+
+    def _check_session(self, session: object) -> None:
+        if self._session is None or session is not self._session:
+            raise RuntimeError("Inactive session")
+
+    def prepare(self, session: object, now_ns: int) -> object | None:
+        self._check_session(session)
+        if self._pending is not None:
+            raise RuntimeError("Sample already pending")
+        sample = self._preview.advance(session, now_ns)
+        if sample.latest_ns is None:
+            return None
+        token = object()
+        self._pending = token, sample
+        return token
+
+    def issue(self, session: object, token: object) -> IntervalSample:
+        self._check_session(session)
+        if self._pending is None or token is not self._pending[0]:
+            raise RuntimeError("Inactive sample")
+        _, sample = self._pending
+        self._pending = None
+        return sample
+
+    def revoke(self, session: object) -> None:
+        self._check_session(session)
+        self._preview.restore()
+        self._session = self._pending = None
+
+    def replace_period(self, session: object, period_ns: int, *, expected_revision: int) -> int:
+        self._check_session(session)
+        self._check_revision(expected_revision)
+        candidate = SessionPreview(period_ns)
+        self.revoke(session)
+        self._preview = candidate
+        self._revision += 1
+        return self._revision
