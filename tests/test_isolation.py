@@ -1026,8 +1026,10 @@ def test_sdk_hold_requires_explicit_offline_mode(monkeypatch, options):
 
 
 @pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
-@pytest.mark.parametrize("cancel", [False, True, "after_exit"])
-def test_strict_host_native_echo(tracked, monkeypatch, cancel, exit_trace):
+@pytest.mark.parametrize("cancel", [False, True, "after_exit", "held_eof"])
+def test_strict_host_native_echo(tracked, monkeypatch, cancel, exit_trace, capsys):
+    import os
+    from contextlib import ExitStack
     from threading import Event
     from gideon.core import assistant
     from tests.test_assistant import FakePlatform
@@ -1036,6 +1038,23 @@ def test_strict_host_native_echo(tracked, monkeypatch, cancel, exit_trace):
     entered, release = Event(), Event()
     wait, finish = isolation._wait, isolation._finish
     completed, exits = [], []
+    writers = ExitStack()
+    if cancel == "held_eof":
+        # Echo requires EOF. Keep only our own extra writer through escalation.
+        if sys.platform == "win32":
+            from gideon.ai._windows_job import _JobChild
+            owner, method = _JobChild, "start"
+        else:
+            owner, method = isolation, "_admit_linux"
+        admit = getattr(owner, method)
+
+        def hold_writer(child, *args):
+            admitted = admit(child, *args)
+            if admitted:
+                writers.callback(os.close, os.dup(child.stdin.fileno()))
+            return admitted
+
+        monkeypatch.setattr(owner, method, hold_writer)
 
     def after_dispatch(child, seconds):
         if child.stdin.closed and not entered.is_set():
@@ -1072,7 +1091,19 @@ def test_strict_host_native_echo(tracked, monkeypatch, cancel, exit_trace):
         assert app.stop(timeout=3)
     finally:
         release.set()
-        assert app.stop(timeout=5), exit_trace
+        try:
+            assert app.stop(timeout=5), exit_trace
+        finally:
+            writers.close()
+            with capsys.disabled():
+                stages = " ".join("/".join((e["stage"], e["operation"], e["result"]))
+                                  for e in exit_trace)
+                print(f"\nNative echo cancel={cancel} {stages}", flush=True)
+    if cancel == "held_eof":
+        assert {"stage": "grace", "operation": "wait", "result": "timeout"} in exit_trace
+        assert {"stage": "terminate", "operation": "signal", "result": "sent"} in exit_trace
+        assert any(e["stage"] in ("terminate", "kill") and e["operation"] == "wait"
+                   and e["result"] == "exit" for e in exit_trace)
     assert exit_trace[-1]["operation"] == "finish" and exit_trace[-1]["result"] == "exit"
     child = children[ticket.request_id]
     assert child.poll() is not None
