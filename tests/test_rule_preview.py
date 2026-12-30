@@ -667,3 +667,54 @@ def test_sqlite_rollback_after_update(sqlite_slots):
     assert error.value.reconcile().state is SlotState.PREVIOUS
     StoredPreviews(second).replace(candidate, expected_revision=0)
     assert first.read() == (1, candidate)
+
+
+@pytest.mark.parametrize("commit", [False, True])
+def test_sqlite_spawn_transaction_boundary(tmp_path, commit):
+    import multiprocessing
+    import sqlite3
+    from contextlib import closing
+    from tests._preview_sqlite import SQLiteSlot, held_writer
+
+    path = tmp_path / "preview.sqlite"
+    old, new = encode_preview_set(entries(1)), encode_preview_set(entries(2))
+    with closing(sqlite3.connect(path, timeout=0)) as db:
+        SQLiteSlot(db).initialize(old)
+
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe()
+    worker = ctx.Process(target=held_writer, args=(path, new, child))
+    with parent, child:
+        worker.start()
+        try:
+            child.close()
+            assert parent.poll(10) and parent.recv_bytes(16) == b"held"
+            with closing(sqlite3.connect(path, timeout=0)) as db:
+                slot = SQLiteSlot(db)
+                assert slot.read() == (0, old)
+                statements = []
+                db.set_trace_callback(statements.append)
+                with pytest.raises(OSError) as error:
+                    slot.compare_exchange((0, old), (1, encode_preview_set(entries(3))))
+                assert error.value.__context__.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                assert statements == ["BEGIN IMMEDIATE"]
+                assert not db.in_transaction
+            parent.send_bytes(b"commit" if commit else b"exit")
+            if commit:
+                assert parent.poll(5) and parent.recv_bytes(16) == b"committed"
+            worker.join(5)
+            assert worker.exitcode == (0 if commit else 23)
+        finally:
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(2)
+            if worker.is_alive():
+                worker.kill()
+                worker.join(2)
+            assert not worker.is_alive()
+            worker.close()
+
+    with closing(sqlite3.connect(path, timeout=0)) as db:
+        slot = SQLiteSlot(db)
+        assert slot.read() == ((1, new) if commit else (0, old))
+        assert StoredPreviews(slot).snapshot().entries == entries(2 if commit else 1)
