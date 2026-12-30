@@ -1,4 +1,5 @@
 import json
+import sys
 from dataclasses import FrozenInstanceError
 
 import pytest
@@ -1064,3 +1065,104 @@ def test_owned_sqlite_memory_image(capsys):
             read_candidate(invalid_json)
         assert str(error.value) != "Invalid fixture image"
         assert slot.read() == (1, new)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux dir_fd experiment only")
+@pytest.mark.parametrize("case", [
+    "replace", "conflict", "occupied", "stage_link", "target_link",
+    "swap_stage", "swap_directory", "redirect_directory", "oversized",
+])
+def test_pinned_preview_directory(tmp_path, case):
+    import os
+    import stat
+
+    zone = tmp_path / "zone"
+    zone.mkdir(mode=0o700)
+    initial = zone.lstat()
+    decoy = tmp_path / "decoy"
+    decoy.mkdir()
+    target, stage = "preview.json", "pending.json"
+    sentinel = decoy / target
+    sentinel.write_bytes(b"untouched")
+    old, new = (encode_preview_set(entries(n)) for n in (1, 2))
+    (zone / target).write_bytes(old)
+    directory = os.open(zone, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+
+    def same_directory():
+        if not os.path.samestat(initial, os.fstat(directory)) or not os.path.samestat(
+                initial, zone.lstat()):
+            raise RevisionConflict
+
+    def checked_file(name, stream):
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or not os.path.samestat(info, os.stat(name, dir_fd=directory, follow_symlinks=False))):
+            raise RevisionConflict
+
+    def update():
+        same_directory()
+        fd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory)
+        with os.fdopen(fd, "wb") as pending:
+            if pending.write(new) != len(new):
+                raise OSError("Incomplete fixture write")
+            pending.flush()
+            if case == "swap_stage":
+                (zone / stage).unlink()
+                (zone / stage).symlink_to(sentinel)
+            if case in ("swap_directory", "redirect_directory"):
+                zone.rename(tmp_path / "original")
+                if case == "swap_directory":
+                    zone.mkdir()
+                    (zone / target).write_bytes(old)
+                else:
+                    zone.symlink_to(decoy, target_is_directory=True)
+            current = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                              dir_fd=directory)
+            with os.fdopen(current, "rb", buffering=0) as source:
+                checked_file(target, source)
+                raw = source.read(8193)
+                if len(raw) != os.fstat(current).st_size:
+                    raise ValueError("Incomplete or oversized fixture")
+                decode_preview_set(raw)
+                if raw != old:
+                    raise RevisionConflict
+                checked_file(stage, pending)
+                same_directory()
+                os.replace(stage, target, src_dir_fd=directory, dst_dir_fd=directory)
+
+    try:
+        if case == "occupied":
+            (zone / stage).write_bytes(b"occupied")
+        elif case == "stage_link":
+            (zone / stage).symlink_to(sentinel)
+        elif case == "target_link":
+            (zone / target).unlink()
+            (zone / target).symlink_to(sentinel)
+        elif case == "conflict":
+            (zone / target).write_bytes(encode_preview_set(entries(3)))
+        elif case == "oversized":
+            (zone / target).write_bytes(old.ljust(8193))
+        previous = (zone / target).lstat()
+        if case == "replace":
+            update()
+            assert (zone / target).read_bytes() == new
+            assert not os.path.samestat(previous, (zone / target).lstat())
+            assert not (zone / stage).exists()
+        else:
+            expected = {"occupied": FileExistsError, "stage_link": FileExistsError,
+                        "target_link": OSError, "oversized": ValueError}
+            with pytest.raises(expected.get(case, RevisionConflict)) as caught:
+                update()
+            if case == "target_link":
+                import errno
+                assert caught.value.errno == errno.ELOOP
+            assert os.path.samestat(previous, os.stat(target, dir_fd=directory, follow_symlinks=False))
+            if case == "occupied":
+                assert (zone / stage).read_bytes() == b"occupied"
+            if case == "swap_directory":
+                assert (zone / target).read_bytes() == old
+        assert list(decoy.iterdir()) == [sentinel]
+        assert sentinel.read_bytes() == b"untouched"
+    finally:
+        os.close(directory)
