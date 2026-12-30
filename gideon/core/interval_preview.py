@@ -1,6 +1,6 @@
 """Pure fixed-interval simulation. No timer, queue, rule binding or dispatch."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 
 _MAX_NS = (1 << 63) - 1
 
@@ -24,6 +24,7 @@ class IntervalPreview:
     first_ns: int
     period_ns: int
     through_ns: int | None = None
+    deferred_at_ns: int | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
         _tick(self.first_ns)
@@ -32,6 +33,10 @@ class IntervalPreview:
             raise ValueError("Positive period required")
         if self.through_ns is not None:
             _tick(self.through_ns)
+        if self.deferred_at_ns is not None:
+            _tick(self.deferred_at_ns)
+            if self._count(self.deferred_at_ns) <= self._count(self.through_ns):
+                raise ValueError("No sample to defer")
 
     def _count(self, end: int | None) -> int:
         if end is None or end < self.first_ns:
@@ -42,6 +47,8 @@ class IntervalPreview:
         _tick(now_ns)
         if self.through_ns is not None and now_ns < self.through_ns:
             raise ValueError("Virtual time moved backwards")
+        if self.deferred_at_ns is not None and now_ns != self.deferred_at_ns:
+            raise ValueError("Drain deferred samples at the original tick")
         total = self._count(now_ns)
         new = total - self._count(self.through_ns)
         cursor = IntervalPreview(self.first_ns, self.period_ns, now_ns)
@@ -185,7 +192,10 @@ def preview_intervals(cursors: tuple[tuple[int, IntervalPreview], ...],
             due.append((step.latest_ns, slot, step))
 
     issued = []
-    for latest, slot, step in sorted(due)[:budget]:
+    due.sort()
+    for _, slot, _ in due[budget:]:
+        updated[slot] = replace(updated[slot], deferred_at_ns=now_ns)
+    for latest, slot, step in due[:budget]:
         updated[slot] = step.cursor
         issued.append((slot, IntervalSample(latest, step.skipped)))
     return IntervalBatch(tuple(sorted(updated.items())), tuple(issued), len(due) - len(issued))
