@@ -1380,3 +1380,42 @@ def test_owner_turnover_fences_inflight_cas():
     assert current.replace(encode_preview_set(entries(3)), expected_revision=0) == (
         PreviewSnapshot(1, entries(3)))
     assert writes == [1]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_import_single_is_disabled_and_requires_fresh_revision(enabled):
+    original = ProcessStartedPreview("Example", "demo", enabled)
+    source = encode_preview(original) + b" "
+    repo = PreviewRepository(encode_preview_set(entries(1)))
+    added = repo.import_single(source, entry_id="chosen", expected_revision=0)
+    assert added == PreviewSnapshot(1, entries(1) + (
+        PreviewEntry("chosen", ProcessStartedPreview("Example", "demo", False)),))
+    assert source == encode_preview(original) + b" "
+    event = Event(ProcessSignal.PROCESS_STARTED, {"process": "demo"})
+    assert evaluate_current(repo, added, event) == SnapshotEvaluation(1, EvaluationStatus.EVALUATED)
+    with pytest.raises(RevisionConflict):
+        repo.import_single(source, entry_id="other", expected_revision=0)
+    with pytest.raises(ValueError):
+        repo.import_single(source, entry_id="chosen", expected_revision=1)
+    assert repo.snapshot() is added
+    explicit = repo.edit(SetEnabled("chosen", True), expected_revision=1)
+    assert evaluate_current(repo, explicit, event).matched_ids == ("chosen",)
+
+
+def test_import_single_rejects_incompatible_or_overflowing_candidate(rule):
+    valid = encode_preview(ProcessStartedPreview("Example", "demo", True))
+    large = ProcessStartedPreview("x" * 230, "y" * 230, True)
+    initial = tuple(PreviewEntry(f"r{i}", large) for i in range(14))
+    for base, source, identifier in (
+        (entries(1), encode(rule), "chosen"),
+        (entries(1), encode_preview_set(entries(1)), "chosen"),
+        (entries(1), encode_preview(ProcessStartedPreview("Demo: second", "demo", True)), "chosen"),
+        (entries(1), valid, "../path"),
+        (entries(16), valid, "chosen"),
+        (initial, encode_preview(large), "chosen"),
+    ):
+        repo = PreviewRepository(encode_preview_set(base))
+        before = repo.snapshot()
+        with pytest.raises(ValueError):
+            repo.import_single(source, entry_id=identifier, expected_revision=0)
+        assert repo.snapshot() is before

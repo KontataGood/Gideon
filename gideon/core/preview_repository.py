@@ -6,7 +6,7 @@ from threading import Lock
 from typing import NamedTuple, Protocol
 
 from gideon.core.rule_preview import (
-    PreviewEntry, ProcessStartedPreview, decode_preview_set, encode_preview_set,
+    PreviewEntry, ProcessStartedPreview, decode_preview, decode_preview_set, encode_preview_set,
 )
 
 
@@ -74,6 +74,12 @@ class PreviewRepository:
     def snapshot(self) -> PreviewSnapshot:
         with self._lock:
             return self._current
+
+    def import_single(self, raw: bytes, *, entry_id: str, expected_revision: int) -> PreviewSnapshot:
+        """Append one Gideon v1 preview as disabled. Never overwrite an existing ID."""
+        _validate_revision(expected_revision)
+        candidate = replace(decode_preview(raw), enabled=False)
+        return self.edit(AddRule(entry_id, candidate), expected_revision=expected_revision)
 
     def edit(self, change: RuleEdit, *, expected_revision: int) -> PreviewSnapshot:
         _validate_revision(expected_revision)
