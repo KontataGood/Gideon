@@ -742,3 +742,104 @@ def test_bridge_confirmation_race(bridge_host, monkeypatch, phase):
             with pytest.raises(Denied, match=reason):
                 bridge.forward(source, key)
             assert len(calls) == 1
+
+
+@dataclass(frozen=True)
+class SourceOffer:
+    source_id: str
+    epoch: int
+    event_id: str
+    issued: int
+    ttl: int
+    process: str = "demo"
+
+
+class Delivery(Enum):
+    FIRST = "first"
+    REPLAY = "replay"
+    UNKNOWN = "unknown"
+    DENIED = "denied"
+
+
+class SourceFixture:
+    """Two authenticated peers and a fixed, trusted issuance ledger. No dispatch."""
+
+    def __init__(self):
+        self.peers = {object(): "a" * 32, object(): "b" * 32}
+        self.issued = {
+            (source, 7, event): SourceOffer(source, 7, event, 100, 10)
+            for source in self.peers.values() for event in ("1" * 32, "2" * 32)
+        }
+        self.receipts = {}
+        self.last = 0
+        self.read_only = False
+
+    def receive(self, peer, offer, now):
+        import re
+
+        denied = (Delivery.DENIED, None)
+        if type(now) is not int or now < self.last:
+            self.read_only = True
+            return denied
+        self.last = now
+        if (type(peer) is not object or type(offer) is not SourceOffer
+                or any(type(uid) is not str or not re.fullmatch("[0-9a-f]{32}", uid)
+                       for uid in (offer.source_id, offer.event_id))
+                or self.peers.get(peer) != offer.source_id
+                or type(offer.epoch) is not int or not 1 <= offer.epoch < 2**63
+                or type(offer.ttl) is not int or not 1 <= offer.ttl <= 10
+                or type(offer.issued) is not int or not 0 <= offer.issued <= now < offer.issued + offer.ttl
+                or type(offer.process) is not str):
+            return denied
+        key = (offer.source_id, offer.epoch, offer.event_id)
+        if self.issued.get(key) != offer:
+            return denied
+        if key in self.receipts:
+            original = self.receipts[key]
+            return (Delivery.REPLAY if original is not None else Delivery.UNKNOWN, original)
+        if self.read_only:
+            return Delivery.UNKNOWN, None
+        self.receipts[key] = uuid4()  # Receipt only. Sender identity precedes delivery.
+        return Delivery.FIRST, self.receipts[key]
+
+
+def test_source_receipt_recovery_is_read_only():
+    host = SourceFixture()
+    a, b = host.peers
+    first, other, independent, unseen = host.issued.values()
+    status, original = host.receive(a, first, 100)
+    assert status is Delivery.FIRST
+    assert host.receive(a, first, 101) == (Delivery.REPLAY, original)
+    assert host.receive(b, first, 101) == (Delivery.DENIED, None)
+    for peer, offer in ((b, independent), (a, other)):
+        assert host.receive(peer, offer, 101)[0] is Delivery.FIRST
+    assert len(set(host.receipts.values())) == 3
+    host.receipts[(other.source_id, other.epoch, other.event_id)] = None
+    assert host.receive(a, other, 102) == (Delivery.UNKNOWN, None)
+
+    # Simulate only trusted recovery evidence, never infer rollback from absence.
+    recovered = SourceFixture()
+    recovered.read_only = True
+    recovered.receipts = host.receipts.copy()
+    new_a, new_b = recovered.peers
+    assert recovered.receive(a, first, 103) == (Delivery.DENIED, None)
+    assert recovered.receive(new_a, first, 103) == (Delivery.REPLAY, original)
+    assert recovered.receive(new_a, other, 103) == (Delivery.UNKNOWN, None)
+    assert recovered.receive(new_b, unseen, 103) == (Delivery.UNKNOWN, None)
+    assert recovered.receive(new_a, first, 110) == (Delivery.DENIED, None)
+    assert recovered.receipts == host.receipts
+
+
+def test_source_offer_cannot_refresh_or_rebind():
+    from dataclasses import replace
+
+    host = SourceFixture()
+    peer = next(iter(host.peers))
+    offer = next(iter(host.issued.values()))
+    for patch in ({"source_id": "A" * 32}, {"event_id": "unknown"}, {"event_id": "3" * 32},
+                  {"epoch": True}, {"epoch": 8}, {"issued": 101}, {"ttl": 11},
+                  {"ttl": True}, {"ttl": 9}, {"process": "different"}):
+        assert host.receive(peer, replace(offer, **patch), 101) == (Delivery.DENIED, None)
+    assert host.receive(peer, offer, 100) == (Delivery.DENIED, None)
+    assert host.receive(peer, offer, 102) == (Delivery.UNKNOWN, None)
+    assert not host.receipts
