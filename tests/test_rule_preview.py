@@ -1647,3 +1647,95 @@ def test_preview_owner_handoff_cas(tmp_path):
         assert slot.read() == (1, new)
     with pytest.raises(PermissionError):
         successor.snapshot()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows cooperative replacement only")
+@pytest.mark.parametrize("case", ["commit", "changed_bytes", "changed_file", "reparse"])
+def test_windows_cooperative_replace(tmp_path, windows_pin, capsys, case):
+    import multiprocessing
+    from tests._preview_location import acquire_once, expect_busy_owner, lock_identity
+
+    outer = tmp_path / "owned"
+    zone = outer / "slot"
+    zone.mkdir(parents=True)
+    marker = outer / "neighbor.json"
+    marker.write_bytes(b"untouched")
+    lock = zone / "preview.lock"
+    lock.write_bytes(b"L")
+    target, pending = zone / "preview.json", zone / "pending.json"
+    old, new = encode_preview_set(entries(1)), encode_preview_set(entries(2))
+    target.write_bytes(old)
+
+    def inspect(path):
+        with windows_pin(path, False), path.open("rb", buffering=0) as stream:
+            identity = lock_identity(stream)
+            raw = stream.read(8193)
+            decode_preview_set(raw)
+            return identity, raw
+
+    with windows_pin(outer, True, 1), windows_pin(zone, True, 3):
+        for directory in (outer, zone):
+            with pytest.raises(PermissionError) as denied:
+                directory.rename(directory.with_name("renamed"))
+            assert denied.value.winerror in (5, 32)
+        with lock.open("r+b", buffering=0) as initial:
+            expected = lock_identity(initial)
+        with lock.open("r+b", buffering=0) as owner:
+            acquire_once(owner, expected)
+            before = inspect(target)
+            with pending.open("xb") as stream:
+                stream.write(new)
+                staged = lock_identity(stream), new
+
+            if case == "commit":
+                worker = multiprocessing.get_context("spawn").Process(
+                    target=expect_busy_owner, args=(zone, expected))
+                worker.start()
+                try:
+                    worker.join(10)
+                    assert worker.exitcode == 0
+                finally:
+                    if worker.is_alive():
+                        worker.terminate()
+                        worker.join(2)
+                    if worker.is_alive():
+                        worker.kill()
+                        worker.join(2)
+                    assert not worker.is_alive()
+                    worker.close()
+            elif case == "changed_bytes":
+                target.write_bytes(encode_preview_set(entries(3)))
+            elif case == "changed_file":
+                other = zone / "other.json"
+                other.write_bytes(old)
+                other.replace(target)
+            else:
+                pending.unlink()
+                try:
+                    pending.symlink_to(marker)
+                except OSError as error:
+                    if error.winerror in (50, 1314):
+                        pytest.skip("No unprivileged symlink support")
+                    raise
+
+            def commit():
+                if (inspect(target) != before or inspect(pending) != staged
+                        or lock_identity(owner) != expected):
+                    raise RevisionConflict("Fixture changed")
+                pending.replace(target)
+                assert inspect(target) == staged
+                assert lock_identity(owner) == expected
+
+            if case == "commit":
+                commit()
+                assert not pending.exists()
+            else:
+                prior = inspect(target)
+                with pytest.raises(ValueError if case == "reparse" else RevisionConflict) as error:
+                    commit()
+                if case == "reparse":
+                    assert str(error.value) == "Reparse point"
+                assert inspect(target) == prior
+        assert marker.read_bytes() == b"untouched"
+    with capsys.disabled():
+        print(f"\nCooperativeWin {case} checked", flush=True)
