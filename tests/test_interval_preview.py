@@ -1,3 +1,6 @@
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
 import pytest
 
 from gideon.core.interval_preview import IntervalPreview, IntervalSample, SessionPreview
@@ -103,3 +106,72 @@ def test_invalid_anchor_never_activates_session():
             preview.begin(base_ns=base)
     session = preview.begin(base_ns=limit - 1)
     assert preview.advance(session, limit) == IntervalSample(limit, 0)
+
+
+@pytest.fixture
+def synthetic_zone():
+    from io import BytesIO
+    from struct import pack
+
+    # In-memory TZif v1: UTC+1 -> UTC+2 -> UTC+1, both switches at 01:00 UTC.
+    transitions = [int(datetime(2025, month, day, 1, tzinfo=timezone.utc).timestamp())
+                   for month, day in ((3, 30), (10, 26))]
+    header = b"TZif" + bytes(16) + pack(">6I", 0, 0, 0, 2, 2, 8)
+    types = pack(">iBBiBB", 3600, 0, 0, 7200, 1, 4)
+    data = header + pack(">iiBB", *transitions, 1, 0) + types + b"STD\0DST\0"
+    return ZoneInfo.from_file(BytesIO(data), key="Synthetic/Preview")
+
+
+def _calendar_candidate(local, zone, instant):
+    if (type(local) is not datetime or local.tzinfo is not None or local.fold
+            or type(zone) is not ZoneInfo or type(instant) is not datetime
+            or instant.tzinfo is not timezone.utc or instant.fold):
+        raise ValueError("Explicit calendar inputs required")
+    candidates = set()
+    for fold in (0, 1):
+        utc = local.replace(tzinfo=zone, fold=fold).astimezone(timezone.utc)
+        if utc.astimezone(zone).replace(tzinfo=None) == local:
+            candidates.add(utc)
+    if candidates != {instant}:
+        raise ValueError("Missing, ambiguous or mismatched time")
+    return instant
+
+
+@pytest.mark.parametrize("month,day,hour,offset", [
+    (3, 30, 1, 1), (3, 30, 3, 2), (10, 26, 1, 2), (10, 26, 3, 1),
+])
+def test_calendar_unique_instant(synthetic_zone, month, day, hour, offset):
+    local = datetime(2025, month, day, hour, 30)
+    instant = (local - timedelta(hours=offset)).replace(tzinfo=timezone.utc)
+    assert _calendar_candidate(local, synthetic_zone, instant) == instant
+    with pytest.raises(ValueError):
+        _calendar_candidate(local, synthetic_zone, instant + timedelta(hours=1))
+
+
+@pytest.mark.parametrize("month,day", [(3, 30), (10, 26)])
+def test_calendar_rejects_gap_and_overlap_even_with_suggested_utc(synthetic_zone, month, day):
+    local = datetime(2025, month, day, 2, 30)
+    for hour in (0, 1):
+        with pytest.raises(ValueError):
+            _calendar_candidate(local, synthetic_zone, datetime(
+                2025, month, day, hour, 30, tzinfo=timezone.utc))
+
+
+def test_calendar_preview_cannot_reactivate_interval(synthetic_zone):
+    preview = SessionPreview(10)
+    old = preview.begin(base_ns=0)
+    assert preview.advance(old, 10) == IntervalSample(10, 0)
+    preview.restore()
+    local = datetime(2025, 3, 30, 3)
+    utc = datetime(2025, 3, 30, 1, tzinfo=timezone.utc)
+    for zone, instant in ((None, utc), (synthetic_zone, 10), (synthetic_zone, local),
+                          (synthetic_zone, utc.astimezone(synthetic_zone))):
+        with pytest.raises(ValueError):
+            _calendar_candidate(local, zone, instant)
+    candidate = _calendar_candidate(local, synthetic_zone, utc)
+    with pytest.raises(RuntimeError):
+        preview.advance(old, 10)
+    fresh = preview.begin(base_ns=5)
+    with pytest.raises(ValueError):
+        preview.advance(fresh, candidate)
+    assert preview.advance(fresh, 5) == IntervalSample(None, 0)
