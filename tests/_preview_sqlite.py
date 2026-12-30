@@ -47,3 +47,30 @@ class SQLiteSlot:
         except sqlite3.Error:
             raise OSError("SQLite preview write unconfirmed") from None
         return changed == 1
+
+
+def held_writer(path, replacement, channel):
+    """Spawn target. Pause after the slot UPDATE, before SQLite commits it."""
+    import os
+    from contextlib import closing
+
+    class HeldConnection(sqlite3.Connection):
+        def __exit__(self, kind, value, traceback):
+            if kind is None:
+                assert self.in_transaction
+                assert SQLiteSlot(self).read() == (1, replacement)
+                channel.send_bytes(b"held")
+                if not channel.poll(10):
+                    raise TimeoutError("No transaction decision")
+                decision = channel.recv_bytes(8)
+                if decision == b"exit":
+                    os._exit(23)  # Only this test child. No commit or Python cleanup.
+                if decision != b"commit":
+                    raise ValueError("Unknown transaction decision")
+            return super().__exit__(kind, value, traceback)
+
+    with channel, closing(sqlite3.connect(path, timeout=0, factory=HeldConnection)) as db:
+        slot = SQLiteSlot(db)
+        if not slot.compare_exchange(slot.read(), (1, replacement)):
+            raise RuntimeError("Unexpected conflict")
+        channel.send_bytes(b"committed")
