@@ -1,6 +1,9 @@
 """Negative preflight only. Neither outcome authorizes opening a database."""
 
+import os
 import stat
+import sys
+from contextlib import ExitStack, contextmanager
 from os.path import samestat
 from enum import Enum
 
@@ -68,3 +71,97 @@ def hold_preview_lock(root, expected, channel):
         channel.send_bytes(b"held")
         if not channel.poll(15) or channel.recv_bytes(8) != b"close":
             raise RuntimeError("Fixture control lost")
+
+
+@contextmanager
+def owned_slot(root, directory_id, expected_lock, memory):
+    """Single sequential client per lease. Only a trusted pytest root is accepted."""
+    from gideon.core.rule_preview import decode_preview_set
+
+    limit = 8 + 8192
+    with ExitStack() as stack:
+        if sys.platform == "linux":
+            directory = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+            stack.callback(os.close, directory)
+
+            def check_root():
+                info = os.fstat(directory)
+                if (info.st_dev, info.st_ino) != directory_id or not samestat(info, root.lstat()):
+                    raise ValueError("Changed directory")
+
+            def opened(name, flags, mode):
+                fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
+                return os.fdopen(fd, mode, buffering=0)
+
+            def check(name, stream):
+                lock_identity(stream)  # Regular, single-link object.
+                if not samestat(os.fstat(stream.fileno()),
+                                os.stat(name, dir_fd=directory, follow_symlinks=False)):
+                    raise ValueError("Changed object")
+
+            check_root()
+            lock = stack.enter_context(opened("preview.lock", os.O_RDWR, "r+b"))
+        elif sys.platform == "win32":
+            lock = stack.enter_context((root / "preview.lock").open("r+b", buffering=0))
+        else:
+            raise RuntimeError("Unsupported test host")
+        acquire_once(lock, expected_lock)
+
+        def verify():
+            if lock.closed or lock_identity(lock) != expected_lock:
+                raise PermissionError("Inactive lease")
+            if sys.platform == "linux":
+                check_root()
+                check("preview.lock", lock)
+
+        class Slot:
+            def read(self):
+                verify()
+                if sys.platform == "linux":
+                    with opened("preview.bin", os.O_RDONLY, "rb") as source:
+                        check("preview.bin", source)
+                        data = source.read(limit + 1)
+                        if len(data) != os.fstat(source.fileno()).st_size:
+                            raise ValueError("Incomplete record")
+                else:
+                    data = bytes(memory).rstrip(b"\0")
+                if not 8 < len(data) <= limit:
+                    raise ValueError("Invalid record")
+                decode_preview_set(data[8:])
+                return int.from_bytes(data[:8], "big"), data[8:]
+
+            def compare_exchange(self, expected, replacement):
+                if self.read() != expected:
+                    return False
+                revision, raw = replacement
+                if type(revision) is not int or revision != expected[0] + 1:
+                    raise ValueError("Invalid revision")
+                decode_preview_set(raw)
+                data = revision.to_bytes(8, "big") + raw
+                if sys.platform == "linux":
+                    with opened("pending.bin", os.O_WRONLY | os.O_CREAT | os.O_EXCL, "wb") as out:
+                        if out.write(data) != len(data):
+                            raise OSError("Incomplete record")
+                        if self.read() != expected:
+                            return False
+                        check("pending.bin", out)
+                        verify()
+                        os.replace("pending.bin", "preview.bin",
+                                   src_dir_fd=directory, dst_dir_fd=directory)
+                else:
+                    memory[:] = data.ljust(limit, b"\0")
+                return True
+
+        yield Slot()
+
+
+def commit_under_lease(args, raw, channel):
+    from gideon.core.preview_repository import StoredPreviews
+
+    with channel, owned_slot(*args) as slot:
+        for stage in (b"held", b"committed"):
+            channel.send_bytes(stage)
+            if not channel.poll(15) or channel.recv_bytes(8) != b"next":
+                raise RuntimeError("Missing fixture acknowledgement")
+            if stage == b"held":
+                StoredPreviews(slot).replace(raw, expected_revision=0)
