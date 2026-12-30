@@ -7,7 +7,8 @@ from gideon.core.event import Event
 from gideon.core.ingress_bridge import ProcessSignal
 from gideon.core.rule_evaluation import Evaluation, EvaluationStatus, evaluate_preview
 from gideon.core.preview_repository import (
-    PreviewRepository, RevisionConflict, SlotState, StoredPreviews, UnconfirmedWrite,
+    AddRule, DeleteRule, PreviewRepository, ReplaceRule, RevisionConflict,
+    SetEnabled, SlotState, StoredPreviews, UnconfirmedWrite,
 )
 from gideon.core.rule_preview import (
     PreviewEntry, ProcessStartedPreview, decode_preview, decode_preview_set,
@@ -482,3 +483,69 @@ def test_preview_bounded_results_and_no_partial_match():
     bad["rules"][-1]["preview"]["actions"] = []
     for invalid in (encode(bad), raw.ljust(8193)):
         assert evaluate_preview(invalid, event) == Evaluation(EvaluationStatus.INVALID_RULES)
+
+
+def test_edit_keeps_ids_order_and_evaluation():
+    repo = PreviewRepository(encode_preview_set(entries(2)))
+    original = repo.snapshot()
+    demo = ProcessStartedPreview("new", "demo", True)
+    repo.edit(AddRule("a", demo), expected_revision=0)
+    updated = repo.edit(ReplaceRule("item-1", demo), expected_revision=1)
+    assert [entry.id for entry in updated.entries] == ["item-0", "item-1", "a"]
+    event = Event(ProcessSignal.PROCESS_STARTED, {"process": "demo"})
+    assert evaluate_preview(encode_preview_set(updated.entries), event).matched_ids == ("item-1", "a")
+    disabled = repo.edit(SetEnabled("item-1", False), expected_revision=2)
+    assert evaluate_preview(encode_preview_set(disabled.entries), event).matched_ids == ("a",)
+    enabled = repo.edit(SetEnabled("item-1", True), expected_revision=3)
+    assert enabled.entries == updated.entries
+    final = repo.edit(DeleteRule("item-0"), expected_revision=4)
+    assert final.revision == 5 and final.entries == updated.entries[1:]
+    assert original.entries == entries(2)
+
+
+def test_edit_invalid_or_out_of_bounds_keeps_snapshot():
+    demo = entries(1)[0].preview
+    repo = PreviewRepository(encode_preview_set(entries(1)))
+    before = repo.snapshot()
+    for change in (
+        AddRule("item-0", demo), AddRule("../a", demo), DeleteRule("item-0"),
+        DeleteRule("missing"), ReplaceRule("missing", demo), SetEnabled("missing", True),
+        SetEnabled("item-0", 1), ReplaceRule("item-0", {"actions": []}), ("delete", "item-0"),
+    ):
+        with pytest.raises(ValueError):
+            repo.edit(change, expected_revision=0)
+        assert repo.snapshot() is before
+    with pytest.raises(ValueError):
+        repo.edit(AddRule("a", demo), expected_revision=False)
+    with pytest.raises(RevisionConflict):
+        repo.edit(AddRule("a", demo), expected_revision=1)
+    assert repo.snapshot() is before
+    full = repo.replace(encode_preview_set(entries(16)), expected_revision=0)
+    with pytest.raises(ValueError):
+        repo.edit(AddRule("a", demo), expected_revision=1)
+    assert repo.snapshot() is full
+
+
+def test_edit_rechecks_revision_after_validation(monkeypatch):
+    repo = PreviewRepository(encode_preview_set(entries(2)))
+    commit = repo.replace
+    winner = encode_preview_set(entries(3))
+
+    def interleave(raw, *, expected_revision):
+        commit(winner, expected_revision=0)
+        return commit(raw, expected_revision=expected_revision)
+
+    monkeypatch.setattr(repo, "replace", interleave)
+    with pytest.raises(RevisionConflict):
+        repo.edit(DeleteRule("item-0"), expected_revision=0)
+    assert repo.snapshot().revision == 1 and repo.snapshot().entries == entries(3)
+
+
+def test_edit_checks_total_bytes_before_commit():
+    large = ProcessStartedPreview("x" * 230, "y" * 230, True)
+    initial = tuple(PreviewEntry(f"r{i}", large) for i in range(14))
+    repo = PreviewRepository(encode_preview_set(initial))
+    before = repo.snapshot()
+    with pytest.raises(ValueError, match="Oversized"):
+        repo.edit(AddRule("extra", large), expected_revision=0)
+    assert repo.snapshot() is before
