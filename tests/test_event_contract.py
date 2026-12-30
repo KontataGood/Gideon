@@ -843,3 +843,89 @@ def test_source_offer_cannot_refresh_or_rebind():
     assert host.receive(peer, offer, 100) == (Delivery.DENIED, None)
     assert host.receive(peer, offer, 102) == (Delivery.UNKNOWN, None)
     assert not host.receipts
+
+
+class JournalStep(Enum):
+    ACCEPTED = "accepted"
+    CLAIMED = "claimed"
+    ACKNOWLEDGED = "acknowledged"
+
+
+class DeliveryJournal(SourceFixture):
+    """Sequential fault model. Only a first admission may cross the claim boundary."""
+
+    def __init__(self):
+        super().__init__()
+        self.steps = {}
+
+    def restart(self):
+        recovered = DeliveryJournal()
+        recovered.read_only = True
+        recovered.last = self.last
+        recovered.receipts = self.receipts.copy()
+        recovered.steps = self.steps.copy()
+        return recovered
+
+    def handle(self, peer, offer, now, publish):
+        status, uid = self.receive(peer, offer, now)
+        if status is Delivery.DENIED:
+            return status, None
+        if status is Delivery.FIRST:
+            self.steps[uid] = JournalStep.ACCEPTED
+            yield "before_claim"
+            self.steps[uid] = JournalStep.CLAIMED
+            yield "before_publish"
+            publish(uid)
+            yield "before_ack"
+            self.steps[uid] = JournalStep.ACKNOWLEDGED
+            yield "after_ack"
+        if uid is None:
+            return Delivery.UNKNOWN, None
+        publication = {
+            JournalStep.ACCEPTED: Publication.ACCEPTED,
+            JournalStep.ACKNOWLEDGED: Publication.PUBLISHED,
+        }.get(self.steps.get(uid), Publication.UNKNOWN)
+        return status, BridgeReceipt(uid, publication)
+
+
+@pytest.mark.parametrize("cut, calls, expected", [
+    ("before_claim", 0, Publication.ACCEPTED),
+    ("before_publish", 0, Publication.UNKNOWN),
+    ("before_ack", 1, Publication.UNKNOWN),
+    ("after_ack", 1, Publication.PUBLISHED),
+])
+def test_journal_crash_never_resumes_dispatch(cut, calls, expected):
+    journal = DeliveryJournal()
+    peer = next(iter(journal.peers))
+    offer = next(iter(journal.issued.values()))
+    published = []
+
+    def publish(uid):
+        assert journal.steps[uid] is JournalStep.CLAIMED
+        published.append(uid)
+
+    operation = journal.handle(peer, offer, 100, publish)
+    for checkpoint in operation:
+        if checkpoint == cut:
+            break
+    else:
+        pytest.fail("Missing crash boundary")
+    operation.close()  # Discard the original continuation, including the reply.
+    uid, = journal.receipts.values()
+    assert published == [uid] * calls
+    recovered = journal.restart()
+    fresh_peer = next(iter(recovered.peers))
+
+    def retry(actor, tick):
+        with pytest.raises(StopIteration) as done:
+            next(recovered.handle(actor, offer, tick, publish))
+        return done.value.value
+
+    assert retry(peer, 101) == (Delivery.DENIED, None)
+    for tick in (102, 103):
+        assert retry(fresh_peer, tick) == (Delivery.REPLAY, BridgeReceipt(uid, expected))
+    recovered.steps.clear()  # Missing claim evidence cannot establish safe rollback.
+    assert retry(fresh_peer, 104) == (Delivery.REPLAY, BridgeReceipt(uid, Publication.UNKNOWN))
+    assert retry(fresh_peer, 110) == (Delivery.DENIED, None)
+    assert not recovered.steps and recovered.receipts == journal.receipts
+    assert published == [uid] * calls
