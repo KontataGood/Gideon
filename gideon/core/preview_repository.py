@@ -75,6 +75,15 @@ class PreviewRepository:
         with self._lock:
             return self._current
 
+    def export_current(self, selected: PreviewSnapshot) -> bytes:
+        """Export only this repository's current selection, without locking the codec."""
+        if selected is not self.snapshot():
+            raise RevisionConflict("Preview selection changed")
+        payload = encode_preview_set(selected.entries)
+        if selected is not self.snapshot():
+            raise RevisionConflict("Preview selection changed")
+        return payload
+
     def import_single(self, raw: bytes, *, entry_id: str, expected_revision: int) -> PreviewSnapshot:
         """Append one Gideon v1 preview as disabled. Never overwrite an existing ID."""
         _validate_revision(expected_revision)
