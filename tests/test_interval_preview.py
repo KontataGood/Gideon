@@ -1,6 +1,6 @@
 import pytest
 
-from gideon.core.interval_preview import IntervalPreview
+from gideon.core.interval_preview import IntervalPreview, IntervalSample, SessionPreview
 
 
 def test_exact_boundaries_duplicates_and_gaps():
@@ -56,3 +56,50 @@ def test_strict_virtual_time(bad):
 def test_zero_period_is_invalid():
     with pytest.raises(ValueError):
         IntervalPreview(0, 0)
+
+
+@pytest.mark.parametrize("now,latest,skipped", [
+    (100, None, 0), (109, None, 0), (110, 110, 0), (129, 120, 1),
+    (155, 150, 4), (10**15 + 1, 10**15, 10**14 - 11),
+])
+def test_session_coalesces_once(now, latest, skipped):
+    preview = SessionPreview(10)
+    session = preview.begin(base_ns=100)
+    assert preview.advance(session, now) == IntervalSample(latest, skipped)
+    assert preview.advance(session, now) == IntervalSample(None, 0)
+
+
+def test_restore_discards_backlog_and_requires_fresh_anchor():
+    preview = SessionPreview(5)
+    old = preview.begin(base_ns=100)
+    assert preview.advance(old, 110) == IntervalSample(110, 1)
+    with pytest.raises(RuntimeError):
+        preview.begin(base_ns=0)
+    preview.restore()
+    preview.restore()
+    for token in (old, None, object()):
+        with pytest.raises(RuntimeError):
+            preview.advance(token, 10000)
+    fresh = preview.begin(base_ns=2)
+    assert fresh is not old
+    with pytest.raises(RuntimeError):
+        preview.advance(old, 999)
+    assert preview.advance(fresh, 2) == IntervalSample(None, 0)
+    assert preview.advance(fresh, 7) == IntervalSample(7, 0)
+    with pytest.raises(ValueError):
+        preview.advance(fresh, 6)
+    assert preview.advance(fresh, 7) == IntervalSample(None, 0)
+    assert preview.advance(fresh, 12) == IntervalSample(12, 0)
+
+
+def test_invalid_anchor_never_activates_session():
+    for period in (False, 0, -1):
+        with pytest.raises(ValueError):
+            SessionPreview(period)
+    preview = SessionPreview(1)
+    limit = (1 << 63) - 1
+    for base in (True, -1, limit):
+        with pytest.raises(ValueError):
+            preview.begin(base_ns=base)
+    session = preview.begin(base_ns=limit - 1)
+    assert preview.advance(session, limit) == IntervalSample(limit, 0)

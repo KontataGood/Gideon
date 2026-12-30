@@ -49,3 +49,40 @@ class IntervalPreview:
             return IntervalStep(cursor, None, 0)
         latest = self.first_ns + (total - 1) * self.period_ns
         return IntervalStep(cursor, latest, new - 1)
+
+
+@dataclass(frozen=True, slots=True)
+class IntervalSample:
+    latest_ns: int | None
+    skipped: int
+
+
+class SessionPreview:
+    """Single-owner simulation. Only the period survives restore."""
+
+    def __init__(self, period_ns: int):
+        _tick(period_ns)
+        if not period_ns:
+            raise ValueError("Positive period required")
+        self._period = period_ns
+        self.restore()
+
+    def restore(self) -> None:
+        self._session = None
+        self._cursor = None
+
+    def begin(self, *, base_ns: int) -> object:
+        """Explicitly anchor a fresh session. The base itself is not due."""
+        if self._session is not None:
+            raise RuntimeError("Session already active")
+        _tick(base_ns)
+        self._cursor = IntervalPreview(base_ns + self._period, self._period, base_ns)
+        self._session = object()
+        return self._session
+
+    def advance(self, session: object, now_ns: int) -> IntervalSample:
+        if self._cursor is None or session is not self._session:
+            raise RuntimeError("Inactive session")
+        step = self._cursor.advance(now_ns)
+        self._cursor = step.cursor
+        return IntervalSample(step.latest_ns, step.skipped)
