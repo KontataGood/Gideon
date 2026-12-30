@@ -1439,3 +1439,33 @@ def test_transfer_host_restart(monkeypatch, lost):
     assert results == [confirmed]
     assert ipc.call_count == int(lost) + 1
     fresh.accepted.assert_called_once_with(MOCK_ENDPOINT, MOCK_BODY)
+
+
+@pytest.mark.parametrize("headers", [
+    [("Host", "other.invalid:11434")],
+    [("Host", "mock.invalid:11434"), ("Host", "other.invalid")],
+    [("Proxy-Authorization", "fixture-only")],
+])
+def test_offline_recipient_headers_before_transport(headers):
+    import httpx
+    from gideon.ai._offline_ollama import MOCK_BODY, MOCK_ENDPOINT, _check, _options
+
+    respond = Mock(side_effect=AssertionError("Unexpected POST"))
+    with httpx.Client(**_options({}, respond), event_hooks={"request": [_check]}) as client:
+        with pytest.raises(RuntimeError, match="^Unexpected SDK request$"):
+            client.post(MOCK_ENDPOINT, headers=headers, content=MOCK_BODY)
+    respond.assert_not_called()
+
+
+def test_offline_redirect_never_reposts():
+    import httpx
+    from gideon.ai._offline_ollama import MOCK_BODY, MOCK_ENDPOINT, _check, _options
+
+    respond = Mock(return_value=httpx.Response(
+        307, headers={"Location": "http://other.invalid/api/chat"}))
+    with httpx.Client(**_options({}, respond)) as client:
+        assert not client.trust_env
+        response = client.post(MOCK_ENDPOINT, content=MOCK_BODY)
+    assert response.status_code == 307
+    respond.assert_called_once()
+    _check(respond.call_args.args[0])
