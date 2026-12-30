@@ -722,3 +722,29 @@ def test_ingress_ttl_retention_and_sample(capsys):
     assert not ingress._pending and not ingress._accepted and not ingress._window._entries
     with capsys.disabled():
         print(f"\nIngress sample 80 roots 160 children: {elapsed / 1e6:.3f} ms", flush=True)
+
+
+@pytest.mark.parametrize("boundary", ["expiry", "ingress_stop"])
+def test_root_handoff_rechecks_admission(host, monkeypatch, boundary):
+    from gideon.core.event_bus import EventBus
+    from gideon.core.ingress_bridge import IngressBridge
+
+    ingress, source, clock = host
+    bus, seen = EventBus(), []
+    bus.subscribe_all(seen.append)
+    bridge = IngressBridge(ingress, bus)
+    key = prepare(host)
+    try:
+        with paused_after(monkeypatch, ingress, "claim",
+                          lambda: bridge.forward(source, key)) as active:
+            if boundary == "expiry":
+                clock.return_value += 10
+            else:
+                assert ingress.stop()
+        with pytest.raises(Denied):
+            active.result(timeout=2)
+        with pytest.raises(Denied):
+            bridge.forward(source, key)
+        assert not seen
+    finally:
+        assert bridge.stop()

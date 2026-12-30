@@ -68,7 +68,10 @@ class IngressBridge:
         with self._operation():
             status, record = self._ingress._delivery(source, key, accept=True)
             if status.pending is not None:
-                self._publish(self._ingress.claim(status.pending))
+                snapshot = self._ingress.claim(status.pending)
+                # Recheck the live root after handoff, without accepting a new delivery.
+                self._ingress._delivery(source, key, accept=False)
+                self._publish(snapshot)
                 record.publisher = self._publisher
             return status.receive_id
 
