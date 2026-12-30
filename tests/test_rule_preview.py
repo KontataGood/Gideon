@@ -5,9 +5,11 @@ import pytest
 
 from gideon.core.event import Event
 from gideon.core.ingress_bridge import ProcessSignal
-from gideon.core.rule_evaluation import Evaluation, EvaluationStatus, evaluate_preview
+from gideon.core.rule_evaluation import (
+    Evaluation, EvaluationStatus, SnapshotEvaluation, evaluate_preview, evaluate_snapshot,
+)
 from gideon.core.preview_repository import (
-    AddRule, DeleteRule, PreviewRepository, ReplaceRule, RevisionConflict,
+    AddRule, DeleteRule, PreviewRepository, PreviewSnapshot, ReplaceRule, RevisionConflict,
     SetEnabled, SlotState, StoredPreviews, UnconfirmedWrite,
 )
 from gideon.core.rule_preview import (
@@ -589,8 +591,7 @@ def test_preview_edit_lost_ack_and_inflight_evaluation(monkeypatch):
         return decoded
 
     def evaluate(snapshot):
-        result = evaluate_preview(encode_preview_set(snapshot.entries), event)
-        return snapshot.revision, result
+        return evaluate_snapshot(snapshot, event, expected_revision=snapshot.revision)
 
     with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
         patch.setattr(rule_evaluation, "decode_preview_set", hold_decoded)
@@ -602,10 +603,10 @@ def test_preview_edit_lost_ack_and_inflight_evaluation(monkeypatch):
             slot.read.return_value = (9, encode_preview_set(newer.entries))
         finally:
             release.set()
-        assert active.result(timeout=2) == (8, Evaluation(EvaluationStatus.EVALUATED, ("item-0",)))
+        assert active.result(timeout=2) == SnapshotEvaluation(8, EvaluationStatus.EVALUATED, ("item-0",))
 
-    assert evaluate(newer) == (2, Evaluation(EvaluationStatus.EVALUATED))
-    assert evaluate(saved.snapshot()) == (9, Evaluation(EvaluationStatus.EVALUATED))
+    assert evaluate(newer) == SnapshotEvaluation(2, EvaluationStatus.EVALUATED)
+    assert evaluate(saved.snapshot()) == SnapshotEvaluation(9, EvaluationStatus.EVALUATED)
     assert selected.revision == 8 and selected.entries == edited.entries
     assert not base.entries[0].preview.enabled
     slot.compare_exchange.assert_called_once_with((7, encode_preview_set(base.entries)), (8, candidate))
@@ -874,3 +875,44 @@ def test_location_swap_after_listing_does_not_grant_access(tmp_path, monkeypatch
     assert not (root / "preview.sqlite").exists()
     with pytest.raises(FileExistsError):
         new_preflight(tmp_path)
+
+
+def test_snapshot_conflict_precedes_evaluation(monkeypatch):
+    from gideon.core import rule_evaluation
+
+    def unexpected(*args):
+        pytest.fail("conflicting request reached evaluator")
+
+    monkeypatch.setattr(rule_evaluation, "evaluate_preview", unexpected)
+    event = Event(ProcessSignal.PROCESS_STARTED, {"process": "marker"})
+    selected = PreviewSnapshot(1, entries(1))
+    assert evaluate_snapshot(selected, event, expected_revision=0) == SnapshotEvaluation(
+        1, EvaluationStatus.REVISION_CONFLICT)
+    for invalid in (True, -1, "marker"):
+        assert evaluate_snapshot(selected, event, expected_revision=invalid) == SnapshotEvaluation(
+            1, EvaluationStatus.INVALID_REVISION)
+        assert evaluate_snapshot(PreviewSnapshot(invalid, entries(1)), event,
+                                 expected_revision=1) == SnapshotEvaluation(
+            None, EvaluationStatus.INVALID_REVISION)
+
+
+def test_snapshot_contract_limits_and_redaction(caplog):
+    event = Event(ProcessSignal.PROCESS_STARTED, {"process": "marker"})
+    rule = ProcessStartedPreview("private", "marker", True)
+    items = tuple(PreviewEntry(f"id{i}", rule) for i in range(16))
+    selected = PreviewSnapshot(3, items)
+    result = evaluate_snapshot(selected, event, expected_revision=3)
+    assert result == SnapshotEvaluation(3, EvaluationStatus.EVALUATED, tuple(e.id for e in items))
+    assert "marker" not in repr(result) and "private" not in repr(result)
+    oversized = ProcessStartedPreview("x" * 255, "y" * 255, True)
+    for invalid in (items + (PreviewEntry("extra", rule),), items[:1] * 2,
+                    tuple(PreviewEntry(e.id, oversized) for e in items)):
+        assert evaluate_snapshot(PreviewSnapshot(3, invalid), event, expected_revision=3) == (
+            SnapshotEvaluation(3, EvaluationStatus.INVALID_RULES))
+    assert evaluate_snapshot({"version": 2}, event, expected_revision=3) == SnapshotEvaluation(
+        None, EvaluationStatus.INVALID_RULES)
+    for kind, status in (("marker", EvaluationStatus.UNSUPPORTED_EVENT),
+                         (ProcessSignal.PROCESS_STARTED, EvaluationStatus.INVALID_EVENT)):
+        bad = Event(kind, {"unexpected": "marker"})
+        assert evaluate_snapshot(selected, bad, expected_revision=3) == SnapshotEvaluation(3, status)
+    assert "private" not in caplog.text and "marker" not in caplog.text
