@@ -46,6 +46,7 @@ jobs:
         run: >-
           python -m pytest -v
           tests/test_permissions.py::test_expired_permit_cannot_revive_after_clock_rollback
+          tests/test_permissions.py::test_clock_interrupt_during_consume_retires_confirmed_permit
           tests/test_permissions.py::test_clock_fault_retires_grants_during_confirmation
           tests/test_request_queue.py::test_factory_task_cancellation_skips_send_and_closes_client
           tests/test_request_queue.py::test_partial_clock_rollback_cannot_restore_queue_budget
