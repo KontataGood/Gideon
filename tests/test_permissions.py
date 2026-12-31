@@ -168,3 +168,25 @@ def test_clock_fault_retires_grants_during_confirmation(manager, clock, bad):
     assert manager.active() == ()
     manager.grant(CHECK, 1)
     assert manager.prepare(CHECK).consume()
+
+
+def test_clock_interrupt_during_consume_retires_confirmed_permit(manager, clock):
+    from asyncio import CancelledError
+
+    manager.grant(CHECK, 10)
+    manager.grant(STOP, 10)
+    other = manager.prepare(CHECK)
+    confirmed = manager.prepare(STOP, lambda: True)
+    interrupted = CancelledError()
+    clock.side_effect = interrupted
+    with pytest.raises(CancelledError) as caught:
+        confirmed.consume()
+    assert caught.value is interrupted
+    clock.side_effect = None
+    assert not confirmed.consume()
+    assert not other.valid()
+    assert manager.active() == ()
+    manager.grant(STOP, 10)
+    assert not confirmed.consume()
+    assert manager.prepare(STOP) is None
+    assert manager.prepare(STOP, lambda: True).consume()
