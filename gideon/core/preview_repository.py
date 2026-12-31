@@ -4,6 +4,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from threading import Lock
 from typing import NamedTuple, Protocol
+from weakref import ref
 
 from gideon.core.rule_preview import (
     PreviewEntry, ProcessStartedPreview, decode_preview, decode_preview_set, encode_preview_set,
@@ -176,13 +177,24 @@ class UnconfirmedWrite(Exception):
         decode_preview_set(expected[1])
 
     def reconcile(self) -> Reconciliation:
-        revision, raw = _read_record(self._store, self._max_revision)
-        snapshot = PreviewSnapshot(revision, decode_preview_set(raw))
-        if (revision, raw) == self._expected:
-            return Reconciliation(SlotState.EXPECTED, snapshot)
-        if (revision, raw) == self._previous:
-            return Reconciliation(SlotState.PREVIOUS, snapshot)
-        return Reconciliation(SlotState.UNEXPECTED, None)
+        return _observe(_read_record(self._store, self._max_revision), self._previous, self._expected)
+
+
+def _observe(record, previous, expected) -> Reconciliation:
+    revision, raw = record
+    snapshot = PreviewSnapshot(revision, decode_preview_set(raw))
+    if record == expected:
+        return Reconciliation(SlotState.EXPECTED, snapshot)
+    if record == previous:
+        return Reconciliation(SlotState.PREVIOUS, snapshot)
+    return Reconciliation(SlotState.UNEXPECTED, None)
+
+
+class _Pending(NamedTuple):
+    owner: ref["StoredPreviews"]
+    error: ref[UnconfirmedWrite]
+    previous: tuple[int, bytes]
+    expected: tuple[int, bytes]
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -204,15 +216,37 @@ class StoredPreviews:
         self._session = object()
         self._gate = Lock()
         self._writing = 0
+        self._pending: _Pending | None = None
 
     def snapshot(self) -> PreviewSnapshot:
         revision, raw = _read_record(self._store, self._max_revision)
         return PreviewSnapshot(revision, decode_preview_set(raw))
 
     def invalidate_selections(self) -> None:
-        """Retire this instance's edit bases without cancelling an admitted CAS."""
+        """Retire edit and recovery handles without cancelling an admitted CAS."""
         with self._gate:
             self._session = object()
+            self._pending = None
+
+    def _require_pending(self, error: UnconfirmedWrite) -> _Pending:
+        pending = self._pending
+        if (self._writing or pending is None or type(error) is not UnconfirmedWrite
+                or pending.owner() is not self or pending.error() is not error
+                or error._store is not self._store
+                or error._previous is not pending.previous or error._expected is not pending.expected
+                or error._max_revision is not self._max_revision):
+            raise RevisionConflict("No current recovery for this owner")
+        return pending
+
+    def reconcile_current(self, error: UnconfirmedWrite) -> Reconciliation:
+        """Observe only this owner's latest uncertain CAS, never replay it."""
+        with self._gate:
+            pending = self._require_pending(error)
+        record = _read_record(self._store, self._max_revision)
+        result = _observe(record, pending.previous, pending.expected)
+        with self._gate:
+            self._require_pending(error)
+        return result
 
     def select(self) -> StoredSelection:
         with self._gate:
@@ -257,7 +291,8 @@ class StoredPreviews:
         with self._gate:
             if selected is not None and selected._session is not self._session:
                 raise RevisionConflict("Stale or foreign preview selection")
-            self._session = object()
+            self._session = generation = object()
+            self._pending = None
             self._writing += 1
         try:
             committed = self._store.compare_exchange(previous, expected)
@@ -270,5 +305,10 @@ class StoredPreviews:
         if committed is False:
             raise RevisionConflict("Preview revision changed")
         if committed is not True:
-            raise UnconfirmedWrite(self._store, previous, expected, max_revision=self._max_revision)
+            error = UnconfirmedWrite(self._store, previous, expected, max_revision=self._max_revision)
+            with self._gate:
+                if generation is self._session:
+                    # Do not keep exception tracebacks alive through the owner.
+                    self._pending = _Pending(ref(self), ref(error), previous, expected)
+            raise error
         return PreviewSnapshot(revision + 1, entries)
