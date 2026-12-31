@@ -271,6 +271,47 @@ def test_private_delivery(tmp_path, capsys):
     assert result.stdout.rstrip().endswith("Временное окружение удалено.")
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
 
+    # Fail the second command after a real install and first preview. Keep
+    # the runner and wheel byte-identical and observe uninstall before cleanup.
+    fault = """
+import runpy
+import subprocess
+from pathlib import Path
+
+real_run = subprocess.run
+events = []
+
+def observe(cmd, **kwargs):
+    if cmd[-2:] == ['gideon.preview_demo', '--apply']:
+        events.append('timeout')
+        raise subprocess.TimeoutExpired(cmd, 60, stderr=b'private-fault-marker')
+    result = real_run(cmd, **kwargs)
+    if cmd[-1] == 'gideon.preview_demo':
+        events.append('preview')
+    if 'uninstall' in cmd:
+        assert Path(cmd[0]).is_file()
+        real_run([cmd[0], '-I', '-B', '-c',
+                  "import importlib.util as u; assert u.find_spec('gideon') is None"], **kwargs)
+        events.append('removed')
+    return result
+
+subprocess.run = observe
+try:
+    runpy.run_path('run_preview.py', run_name='__main__')
+finally:
+    assert events == ['preview', 'timeout', 'removed'], events
+"""
+    failed = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", fault],
+        cwd=tmp_path, env=env, stdin=subprocess.DEVNULL,
+        capture_output=True, encoding="utf-8", timeout=120,
+    )
+    assert failed.returncode == 1 and not failed.stderr
+    assert "Проверка не завершена" in failed.stdout
+    assert "private-fault-marker" not in failed.stdout
+    assert "Временное окружение удалено." not in failed.stdout
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
     from tests.run_preview import _run_demo
     existing = tmp_path / "venv"
     existing.mkdir()
