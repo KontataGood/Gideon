@@ -2058,3 +2058,37 @@ def test_malformed_record_never_becomes_a_snapshot_or_write_base():
         with pytest.raises(ValueError):
             owner.replace(raw, expected_revision=1)
     slot.compare_exchange.assert_not_called()
+
+
+@pytest.mark.parametrize("limit", [2**63 - 1, 2**64 - 1])
+def test_explicit_revision_ceiling_precedes_cas_and_survives_lost_ack(limit):
+    from unittest.mock import Mock
+
+    raw = encode_preview_set(entries(1))
+    slot = Mock()
+    for invalid in (True, -1, 1.0):
+        with pytest.raises(ValueError):
+            StoredPreviews(slot, max_revision=invalid)
+    owner = StoredPreviews(slot, max_revision=limit)
+    with pytest.raises(ValueError):
+        owner.replace(raw, expected_revision=limit + 1)
+    assert slot.mock_calls == []
+
+    slot.read.return_value = (limit - 1, raw)
+    slot.compare_exchange.return_value = 1  # not a boolean acknowledgement
+    with pytest.raises(UnconfirmedWrite) as lost:
+        owner.replace_selected(raw, selected=owner.select())
+    slot.read.return_value = (limit + 1, raw)
+    for read in (owner.snapshot, owner.select, lost.value.reconcile):
+        with pytest.raises(ValueError):
+            read()
+
+    slot.read.return_value = (limit, raw)
+    assert lost.value.reconcile().state is SlotState.EXPECTED
+    selected = owner.select()
+    assert selected.snapshot.revision == limit
+    with pytest.raises(ValueError):
+        owner.replace(raw, expected_revision=limit)
+    with pytest.raises(ValueError):
+        owner.replace_selected(raw, selected=selected)
+    slot.compare_exchange.assert_called_once_with((limit - 1, raw), (limit, raw))
