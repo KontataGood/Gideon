@@ -1157,3 +1157,42 @@ def test_factory_task_cancellation_skips_send_and_closes_client(build, queues):
     send.assert_not_called()
     client.close.assert_awaited_once()
     assert queue.submit(build(lambda **_: "ready")[0].agent, "next").result(timeout=3)[0] == "ready"
+
+
+def test_partial_clock_rollback_cannot_restore_queue_budget(build, queues):
+    from unittest.mock import AsyncMock
+    from gideon.ai.async_transport import run_queued_call
+    from gideon.core.request_control import checkpoint
+
+    clock = Mock(return_value=0)
+    client = Mock(close=AsyncMock())
+    send = AsyncMock(return_value="late")
+
+    def create(budget):
+        clock.return_value = 4
+        checkpoint()
+        clock.return_value = 2  # still later than admission, earlier than last check
+        return client
+
+    host = build(lambda **_: run_queued_call(create, send))[0]
+    queue = queues(workers=1, clock=clock)
+    ticket = queue.submit(host.agent, "rollback", timeout=10)
+    assert ticket.result(timeout=3)[1].reason == "deadline"
+    send.assert_not_called()
+    client.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("fault", [2, 10, float("nan")])
+def test_timed_out_control_stays_expired(fault):
+    from gideon.core.request_control import RequestControl, RequestTimedOut
+
+    clock = Mock(return_value=0)
+    control = RequestControl(timeout=10, clock=clock)
+    clock.return_value = 4
+    assert control.remaining() == 6
+    clock.return_value = fault
+    with pytest.raises(RequestTimedOut):
+        control.check()
+    clock.return_value = 5
+    with pytest.raises(RequestTimedOut):
+        control.check()
