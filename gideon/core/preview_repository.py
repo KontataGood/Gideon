@@ -1,6 +1,6 @@
 """Inert preview snapshots. No filesystem or execution adapter."""
 
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from threading import Lock
 from typing import NamedTuple, Protocol
@@ -162,26 +162,51 @@ class UnconfirmedWrite(Exception):
         return Reconciliation(SlotState.UNEXPECTED, None)
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class StoredSelection:
+    """Local edit base, not a credential or proof of a previous commit."""
+
+    snapshot: PreviewSnapshot
+    _raw: bytes = field(repr=False)
+    _session: object = field(repr=False)
+
+
 class StoredPreviews:
     def __init__(self, store: PreviewStore):
         self._store = store
+        self._session = object()
 
     def snapshot(self) -> PreviewSnapshot:
+        return self.select().snapshot
+
+    def select(self) -> StoredSelection:
         revision, raw = self._store.read()
         _validate_revision(revision)
-        return PreviewSnapshot(revision, decode_preview_set(raw))
+        return StoredSelection(PreviewSnapshot(revision, decode_preview_set(raw)), raw, self._session)
+
+    def replace_selected(self, raw: bytes, *, selected: StoredSelection) -> PreviewSnapshot:
+        """Compare against the original read, even if a later read has the same revision."""
+        if type(selected) is not StoredSelection or selected._session is not self._session:
+            raise RevisionConflict("Foreign preview selection")
+        revision = selected.snapshot.revision
+        _validate_revision(revision)
+        if decode_preview_set(selected._raw) != selected.snapshot.entries:
+            raise RevisionConflict("Invalid preview selection")
+        return self._commit(decode_preview_set(raw), (revision, selected._raw))
 
     def replace(self, raw: bytes, *, expected_revision: int) -> PreviewSnapshot:
         _validate_revision(expected_revision)
         entries = decode_preview_set(raw)
-        payload = encode_preview_set(entries)
         revision, old = self._store.read()
         _validate_revision(revision)
         if revision != expected_revision:
             raise RevisionConflict("Preview revision changed")
         decode_preview_set(old)
-        previous = (revision, old)
-        expected = (revision + 1, payload)
+        return self._commit(entries, (revision, old))
+
+    def _commit(self, entries: tuple[PreviewEntry, ...], previous: tuple[int, bytes]) -> PreviewSnapshot:
+        revision, _ = previous
+        expected = (revision + 1, encode_preview_set(entries))
         try:
             committed = self._store.compare_exchange(previous, expected)
         except OSError:
