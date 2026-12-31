@@ -1799,3 +1799,46 @@ def test_new_owner_without_intent(tmp_path):
         assert _inspect_without_intent(root, (info.st_dev, info.st_ino), identity) == (
             "UNKNOWN", reason)
         assert evidence() == before
+
+
+def test_selected_write_compares_original_bytes_and_session():
+    original = encode_preview_set(entries(1))
+    replacement = encode_preview_set(entries(2))
+
+    class Slot:
+        record = (7, original)
+        attempts = 0
+
+        def read(self):
+            return self.record
+
+        def compare_exchange(self, expected, proposed):
+            self.attempts += 1
+            if self.record != expected:
+                return False
+            self.record = proposed
+            return True
+
+    slot = Slot()
+    owner = StoredPreviews(slot)
+    selected = owner.select()
+    assert selected.snapshot == PreviewSnapshot(7, entries(1))
+    with pytest.raises(RevisionConflict):
+        StoredPreviews(slot).replace_selected(replacement, selected=selected)
+    with pytest.raises(ValueError):
+        owner.replace_selected(b"{", selected=selected)
+    assert slot.attempts == 0
+
+    # Even a semantically equivalent re-encoding changes the trusted pair.
+    for changed in (encode_preview_set(entries(3)), original + b" "):
+        slot.record = (7, changed)
+        with pytest.raises(RevisionConflict):
+            owner.replace_selected(replacement, selected=selected)
+        assert slot.record == (7, changed)
+
+    fresh = owner.select()
+    assert owner.replace_selected(replacement, selected=fresh) == PreviewSnapshot(8, entries(2))
+    with pytest.raises(RevisionConflict):
+        owner.replace_selected(original, selected=fresh)
+    assert slot.record == (8, replacement)
+    assert slot.attempts == 4
