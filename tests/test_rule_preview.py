@@ -1895,3 +1895,64 @@ def test_owner_write_fences_restored_pair_and_overlapping_read(lost_ack):
     assert slot.attempts == 1 and slot.record == original
     assert owner.replace_selected(replacement, selected=owner.select()).revision == 8
     assert slot.attempts == 2
+
+
+def test_selection_cannot_adopt_a_later_revision_with_identical_bytes():
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    payload = encode_preview_set(entries(1))
+    slot = Mock()
+    slot.read.return_value = (4, payload)
+    slot.compare_exchange.return_value = True
+    owner = StoredPreviews(slot)
+    selected = owner.select()
+    slot.read.return_value = (5, payload)
+    newer = owner.snapshot()
+    altered = replace(selected, snapshot=newer)
+    with pytest.raises(RevisionConflict):
+        owner.replace_selected(encode_preview_set(entries(2)), selected=altered)
+    slot.compare_exchange.assert_not_called()
+    assert owner.replace_selected(payload, selected=owner.select()).revision == 6
+
+
+def test_identical_selected_writers_during_lost_ack():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event as Signal
+
+    committed, release = Signal(), Signal()
+    payload = encode_preview_set(entries(2))
+
+    class Slot:
+        record = (7, encode_preview_set(entries(1)))
+        attempts = 0
+
+        def read(self):
+            return self.record
+
+        def compare_exchange(self, expected, proposed):
+            self.attempts += 1
+            assert self.record == expected
+            self.record = proposed
+            committed.set()
+            assert release.wait(5)
+            raise OSError("lost acknowledgement")
+
+    slot = Slot()
+    owner = StoredPreviews(slot)
+    first, second = owner.select(), owner.select()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writer = pool.submit(owner.replace_selected, payload, selected=first)
+        try:
+            assert committed.wait(3)
+            loser = pool.submit(owner.replace_selected, payload, selected=second)
+            with pytest.raises(RevisionConflict):
+                loser.result(timeout=3)
+            with pytest.raises(RevisionConflict):
+                pool.submit(owner.select).result(timeout=3)
+        finally:
+            release.set()
+        with pytest.raises(UnconfirmedWrite) as lost:
+            writer.result(timeout=3)
+    assert lost.value.reconcile().state is SlotState.EXPECTED
+    assert slot.attempts == 1
