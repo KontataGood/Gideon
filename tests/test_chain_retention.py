@@ -128,3 +128,24 @@ def test_raising_clock_and_invalid_id(window):
 def test_invalid_limits(capacity, ttl):
     with pytest.raises(ValueError):
         ChainWindow(clock=lambda: 0, capacity=capacity, ttl_ns=ttl)
+
+
+@pytest.mark.parametrize("received", [False, True])
+def test_clock_stop_cannot_repopulate_closed_window(window, received):
+    pool, clock = window
+    pool.open_received(uuid4())
+
+    def retire():
+        pool.stop()
+        return 101
+
+    clock.side_effect = retire
+    with pytest.raises(Denied, match="closed"):
+        if received:
+            pool.open_received(uuid4())
+        else:
+            pool.open(uuid4(), 100)
+    assert pool.closed and not pool.retained_roots()
+    with pytest.raises(Denied, match="closed"):
+        pool.sweep()
+    assert clock.call_count == 2
