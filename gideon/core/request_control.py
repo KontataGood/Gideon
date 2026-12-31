@@ -32,6 +32,8 @@ class RequestControl:
         self._admitted_timeout = timeout
         self._started_at = None if timeout is None else clock()
         self._deadline = None if timeout is None else self._started_at + timeout
+        self._last_tick = self._started_at
+        self._timing = Lock()
         self._cancelled = Event()
         self._binding = Lock()
         self._transport_task: asyncio.Task | None = None
@@ -72,14 +74,24 @@ class RequestControl:
             raise RequestCancelled()
         if self._deadline is None:
             return None
+        with self._timing:
+            lower = self._last_tick
+            if lower is None:
+                raise RequestTimedOut()
+        # Do not hold a request lock across the injected clock.
         now = self._clock()
-        if now < self._started_at:
-            raise RequestTimedOut()
-        seconds = self._deadline - now
-        if not isfinite(seconds) or seconds <= 0:
-            raise RequestTimedOut()
-        # A same-tick subtraction can round above the original duration.
-        return min(seconds, self._admitted_timeout)
+        with self._timing:
+            if self._last_tick is None or not isfinite(now) or now < lower:
+                self._last_tick = None
+                raise RequestTimedOut()
+            # Concurrent samples may finish out of order. Never restore budget.
+            self._last_tick = max(now, self._last_tick)
+            seconds = self._deadline - self._last_tick
+            if not isfinite(seconds) or seconds <= 0:
+                self._last_tick = None
+                raise RequestTimedOut()
+            # A same-tick subtraction can round above the original duration.
+            return min(seconds, self._admitted_timeout)
 
     def check(self) -> None:
         self.remaining()
