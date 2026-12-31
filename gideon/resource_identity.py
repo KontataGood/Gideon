@@ -161,7 +161,7 @@ class ResourceGuard:
                 return (
                     type(request) is Scope and request == scope
                     and type(pinned) is type(target) and pinned == target
-                    and current() and permit.consume()
+                    and permit.valid() and current() and permit.consume()
                 )
             except Exception:
                 return False

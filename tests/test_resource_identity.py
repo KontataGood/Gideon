@@ -216,3 +216,35 @@ def test_absent_grant_does_not_query_platform(rig):
     assert guard.prepare(STOP) is None
     platform.resolve.assert_not_called()
     channel.session.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["revoked", "expired", "reissued"])
+def test_retired_approval_skips_final_resource_lookup(rig, change):
+    grants, platform, channel, guard, clock = rig
+    grants.grant(STOP, 10)
+    approval = guard.prepare(STOP)
+    if change == "expired":
+        clock.return_value = 11
+    else:
+        grants.revoke(STOP)
+        if change == "reissued":
+            grants.grant(STOP, 10)
+    platform.resolve = Mock(return_value=WINDOW)
+    channel.session.reset_mock()
+    assert not approval.consume(STOP, WINDOW)
+    platform.resolve.assert_not_called()
+    channel.session.assert_not_called()
+
+
+def test_revocation_inside_final_lookup_still_denies(rig):
+    grants, platform, _, guard, _ = rig
+    grants.grant(STOP, 10)
+    approval = guard.prepare(STOP)
+
+    def resolve(scope):
+        grants.revoke(scope)
+        return WINDOW
+
+    platform.resolve = Mock(side_effect=resolve)
+    assert not approval.consume(STOP, WINDOW)
+    platform.resolve.assert_called_once_with(STOP)
