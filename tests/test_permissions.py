@@ -140,3 +140,31 @@ def test_non_scope_and_invalid_clock_fail_closed(manager, clock):
     clock.return_value = float("nan")
     with pytest.raises(ValueError):
         manager.grant(CHECK, 10)
+
+
+def test_expired_permit_cannot_revive_after_clock_rollback(manager, clock):
+    manager.grant(STOP, 10)
+    permit = manager.prepare(STOP, lambda: True)
+    clock.return_value = 110
+    assert not permit.valid()
+    clock.return_value = 105
+    assert not permit.consume()
+    assert manager.active() == ()
+
+
+@pytest.mark.parametrize("bad", [float("-inf"), float("nan"), False, 99, RuntimeError()])
+def test_clock_fault_retires_grants_during_confirmation(manager, clock, bad):
+    manager.grant(STOP, 10)
+    manager.grant(CHECK, 10)
+    prior = manager.prepare(CHECK)
+
+    def confirm():
+        clock.side_effect = [bad]
+        return True
+
+    assert manager.prepare(STOP, confirm) is None
+    clock.side_effect = None
+    assert not prior.consume()
+    assert manager.active() == ()
+    manager.grant(CHECK, 1)
+    assert manager.prepare(CHECK).consume()
