@@ -130,3 +130,42 @@ def test_schedule_compare_reports_latest_ticks_and_distinct_missed_counts():
     assert "--compare" in run_demo("--help", module=module).stdout
     error = run_demo("--compare", "--apply", module=module)
     assert error.returncode == 2 and not error.stdout
+
+
+def test_demo_undo_restores_content_in_a_new_revision():
+    module = "gideon.preview_undo"
+    result = run_demo(module=module)
+    assert result.returncode == 0 and not result.stderr
+    assert "Только предпросмотр" in result.stdout
+    assert result.stdout.splitlines()[2:5] == [
+        "До правки · ревизия 0 · совпадения: нет",
+        "После включения · ревизия 1 · совпадения: demo-start",
+        "После отмены · ревизия 2 · совпадения: нет",
+    ]
+    assert "Содержимое восстановлено" in result.stdout
+    error = run_demo("--apply", "private-marker", module=module)
+    assert error.returncode == 2 and not error.stdout and "private-marker" not in error.stderr
+
+
+def test_demo_undo_conflict_keeps_intervening_edit(monkeypatch, capsys):
+    from gideon import preview_undo
+    from gideon.core.preview_repository import PreviewRepository, ReplaceRule
+    from gideon.core.rule_preview import ProcessStartedPreview
+
+    edit = PreviewRepository.edit_selected
+    winner = ProcessStartedPreview("private-marker", "other.exe", True)
+    observed = []
+
+    def interleave(repo, change, *, selected):
+        if selected.revision == 1:
+            edit(repo, ReplaceRule(change.id, winner), selected=selected)
+            observed.append(repo)
+        return edit(repo, change, selected=selected)
+
+    monkeypatch.setattr(PreviewRepository, "edit_selected", interleave)
+    monkeypatch.setattr(sys, "argv", ["preview_undo"])
+    assert preview_undo.main() == 1
+    out, err = capsys.readouterr()
+    assert not out and "Черновик изменился" in err and "private-marker" not in err
+    repo, = observed
+    assert repo.snapshot().revision == 2 and repo.snapshot().entries[0].preview == winner
