@@ -344,6 +344,18 @@ def test_preview_stdin_only_reports_aggregate_counts():
             assert marker not in output
         return result
 
+    from gideon.core.rule_preview import encode_preview
+
+    single = encode_preview(entry(0).preview).ljust(4096)
+    one = run(single, "--single")
+    assert one.returncode == 0 and not one.stderr
+    assert "Правил: 1. Все выключены. Совпадений: 0." in one.stdout.decode()
+    assert "по одному: 1." in one.stdout.decode()
+    for data, args in ((single, ()), (raw, ("--single",)), (single + b" ", ("--single",)),
+                       (single, ("--single", "--single")), (single, ("--single", "private-path"))):
+        refused = run(data, *args)
+        assert refused.returncode == 2 and not refused.stdout and refused.stderr
+
     full = raw.ljust(8192)
     ok = run(full)
     assert ok.returncode == 0 and not ok.stderr
@@ -356,9 +368,10 @@ def test_preview_stdin_only_reports_aggregate_counts():
         assert refused.returncode == 2 and not refused.stdout and refused.stderr
 
 
-def test_preview_stdin_stalled_pipe_has_no_partial_result():
+@pytest.mark.parametrize("args", [(), ("--single",)])
+def test_preview_stdin_stalled_pipe_has_no_partial_result(args):
     with subprocess.Popen(
-        [sys.executable, "-B", "-S", "-m", "gideon.preview_stdin"],
+        [sys.executable, "-B", "-S", "-m", "gideon.preview_stdin", *args],
         cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     ) as process:
