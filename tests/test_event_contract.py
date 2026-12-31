@@ -866,15 +866,27 @@ class DeliveryJournal(SourceFixture):
         recovered.steps = self.steps.copy()
         return recovered
 
-    def handle(self, peer, offer, now, publish):
-        status, uid = self.receive(peer, offer, now)
+    def handle(self, peer, offer, clock, publish):
+        status, uid = self.receive(peer, offer, clock())
+
+        def live(stage):
+            if self.receipts.get((offer.source_id, offer.epoch, offer.event_id)) != uid:
+                return False
+            observed = self.receive(peer, offer, clock())
+            return (not self.read_only and observed == (Delivery.REPLAY, uid)
+                    and self.steps.get(uid) is stage)
+
         if status is Delivery.DENIED:
             return status, None
         if status is Delivery.FIRST:
             self.steps[uid] = JournalStep.ACCEPTED
             yield "before_claim"
+            if not live(JournalStep.ACCEPTED):
+                return Delivery.DENIED, None
             self.steps[uid] = JournalStep.CLAIMED
             yield "before_publish"
+            if not live(JournalStep.CLAIMED):
+                return Delivery.DENIED, None
             publish(uid)
             yield "before_ack"
             self.steps[uid] = JournalStep.ACKNOWLEDGED
@@ -904,7 +916,7 @@ def test_journal_crash_never_resumes_dispatch(cut, calls, expected):
         assert journal.steps[uid] is JournalStep.CLAIMED
         published.append(uid)
 
-    operation = journal.handle(peer, offer, 100, publish)
+    operation = journal.handle(peer, offer, lambda: 100, publish)
     for checkpoint in operation:
         if checkpoint == cut:
             break
@@ -918,7 +930,7 @@ def test_journal_crash_never_resumes_dispatch(cut, calls, expected):
 
     def retry(actor, tick):
         with pytest.raises(StopIteration) as done:
-            next(recovered.handle(actor, offer, tick, publish))
+            next(recovered.handle(actor, offer, lambda: tick, publish))
         return done.value.value
 
     assert retry(peer, 101) == (Delivery.DENIED, None)
@@ -929,3 +941,125 @@ def test_journal_crash_never_resumes_dispatch(cut, calls, expected):
     assert retry(fresh_peer, 110) == (Delivery.DENIED, None)
     assert not recovered.steps and recovered.receipts == journal.receipts
     assert published == [uid] * calls
+
+
+@pytest.mark.parametrize("cut", ["before_claim", "before_publish", "live"])
+def test_source_deadline_before_bridge_admission(cut):
+    from gideon.core.event_ingress import EventIngress, Source
+
+    journal = DeliveryJournal()
+    peer = next(iter(journal.peers))
+    offer = next(iter(journal.issued.values()))
+    now = 100
+    source, bus = Source(), EventBus()
+    ingress = EventIngress(source, ProcessKind, clock=lambda: now, capacity=1, ttl_ns=10)
+    bridge = IngressBridge(ingress, bus)
+    calls, routes = [], []
+    bus.subscribe_all(calls.append)
+
+    def publish(uid):
+        key = ingress.prepare(source, ProcessKind.PROCESS_STARTED, "ProcessWatcher",
+                              {"process": offer.process})
+        routes.append((uid, bridge.forward(source, key)))
+        assert bridge.receipt(source, key).publication is Publication.PUBLISHED
+
+    try:
+        op = journal.handle(peer, offer, lambda: now, publish)
+        assert next(op) == "before_claim"
+        if cut != "before_claim":
+            assert next(op) == "before_publish"
+        now = 109 if cut == "live" else 110
+        assert list(op) == (["before_ack", "after_ack"] if cut == "live" else [])
+        uid, = journal.receipts.values()
+        assert journal.steps[uid] is {
+            "before_claim": JournalStep.ACCEPTED,
+            "before_publish": JournalStep.CLAIMED,
+            "live": JournalStep.ACKNOWLEDGED,
+        }[cut]
+        retry = journal.handle(peer, offer, lambda: now, publish)
+        with pytest.raises(StopIteration) as result:
+            next(retry)
+        if cut == "live":
+            assert result.value.value == (Delivery.REPLAY, BridgeReceipt(uid, Publication.PUBLISHED))
+            assert routes[0][0] == uid
+        else:
+            assert result.value.value == (Delivery.DENIED, None)
+        assert len(routes) == len(calls) == int(cut == "live")
+    finally:
+        assert bridge.stop()
+
+
+# Autom Task 55e8bc85: event_bus.py:171-175, process_watcher.py:167-207.
+# Only the started delta. The upstream bus ignores callback return values.
+class StartedDelta:
+    def __init__(self):
+        self.previous = set()
+
+    def poll(self, current, typed, global_listeners):
+        for name in current - self.previous:
+            for callback in typed:
+                callback(name)
+            for callback in global_listeners:
+                callback(name)
+        self.previous = current
+
+
+class SubscriberStatus(Enum):
+    PUBLISHED = "published"
+    UNKNOWN = "unknown"
+
+
+def test_unguarded_failure_prevents_upstream_snapshot_commit():
+    delta, later = StartedDelta(), []
+
+    def fail(name):
+        raise RuntimeError("synthetic")
+
+    try:
+        delta.poll({"demo"}, [fail], [later.append])
+    except RuntimeError as error:
+        assert str(error) == "synthetic"
+    else:
+        raise AssertionError("Expected unguarded callback failure")
+    assert not later and not delta.previous
+
+
+def test_isolated_subscriber_preserves_delta_and_never_replays_unknown():
+    from gideon.core.event_ingress import EventIngress, Source
+
+    source, bus = Source(), EventBus()
+    ingress = EventIngress(source, ProcessKind, clock=lambda: 100, capacity=2, ttl_ns=10)
+    bridge = IngressBridge(ingress, bus)
+    delta, later, attempts, reports = StartedDelta(), [], [], []
+
+    def listener(event):
+        name = event.data["process"]
+        attempts.append(name)
+        if name == "demo":
+            raise RuntimeError("private synthetic detail")
+
+    def subscriber(name):
+        # Local status channel. Never retry prepare or forward on failure.
+        status = SubscriberStatus.UNKNOWN
+        try:
+            key = ingress.prepare(source, ProcessKind.PROCESS_STARTED,
+                                  "ProcessWatcher", {"process": name})
+            bridge.forward(source, key)
+            if bridge.receipt(source, key).publication is Publication.PUBLISHED:
+                status = SubscriberStatus.PUBLISHED
+        except Exception:
+            status = SubscriberStatus.UNKNOWN
+        reports.append(status)
+
+    bus.subscribe_all(listener)
+    try:
+        delta.poll({"demo"}, [subscriber], [later.append])
+        assert delta.previous == {"demo"}
+        assert reports == [SubscriberStatus.UNKNOWN]
+        delta.poll({"demo"}, [subscriber], [later.append])
+        delta.poll({"demo", "next"}, [subscriber], [later.append])
+        assert attempts == later == ["demo", "next"]
+        assert reports == [SubscriberStatus.UNKNOWN, SubscriberStatus.PUBLISHED]
+        assert delta.previous == {"demo", "next"}
+    finally:
+        assert bridge.stop()
