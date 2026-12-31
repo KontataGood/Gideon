@@ -39,10 +39,40 @@ def _digest(files):
     return "".join(f"{sha256(data).hexdigest()}  {name}\n" for name, data in sorted(files.items()))
 
 
-def build_demo(root: Path) -> bytes:
-    files = {name: (root / name).read_text(encoding="utf-8").encode() for name in SOURCES}
+V2_REVISION = "e71f2a2e2a4a045e23a074db15c7ea6e26f8bd5d"
+V2_SOURCES = SOURCES + (
+    "gideon/preview_undo.py", "gideon/preview_schedule.py", "gideon/core/interval_preview.py",
+)
+V2_GUIDE = """Gideon v2 · Только демонстрация. Это не релиз и не рабочий Gideon.
+
+Распакуйте ZIP в новую пустую папку. Откройте в ней терминал.
+Нужен Python 3.12 без дополнительных пакетов. В Linux вместо python
+можно использовать python3. Запускайте команды по одной.
+
+Правило выключено, затем пример включения в памяти
+python -B -S -m gideon.preview_demo
+python -B -S -m gideon.preview_demo --apply
+
+Виртуальные минуты и сравнение интервалов 5 и 10 минут
+python -B -S -m gideon.preview_schedule
+python -B -S -m gideon.preview_schedule --compare
+
+Включение и отмена с показом ревизий 0, 1 и 2
+python -B -S -m gideon.preview_undo
+
+Каждая команда начинает с нуля. Все примеры вымышлены. Демо не запускает
+программы или таймеры, не использует сеть и не сохраняет изменения.
+"""
+
+
+def build_demo(root: Path, *, v2: bool = False) -> bytes:
+    sources = V2_SOURCES if v2 else SOURCES
+    revision = V2_REVISION if v2 else REVISION
+    pin = ("30059c61645bc7c44ea5cfb5071bdf927b7cb849fafdd937653599122ace5d82" if v2
+           else "f60b33c830bc7717736bdaf646278ece812587183329462e29f97515ef45c696")
+    files = {name: (root / name).read_text(encoding="utf-8").encode() for name in sources}
     # Normalize checkout line endings. A new source revision requires review.
-    if sha256(_digest(files).encode()).hexdigest() != "f60b33c830bc7717736bdaf646278ece812587183329462e29f97515ef45c696":
+    if sha256(_digest(files).encode()).hexdigest() != pin:
         raise ValueError("Unreviewed demo sources")
 
     # Keep only the signal enum and the in-memory repository prefix.
@@ -51,9 +81,9 @@ def build_demo(root: Path) -> bytes:
     files[bridge] = b"from enum import Enum\n\n\nclass ProcessSignal(Enum):" + signal.rstrip() + b"\n"
     repo = "gideon/core/preview_repository.py"
     files[repo] = files[repo].split(b"class PreviewStore(Protocol):", 1)[0].rstrip() + b"\n"
-    files["README.txt"] = GUIDE.encode()
+    files["README.txt"] = (V2_GUIDE if v2 else GUIDE).encode()
     files["MANIFEST.txt"] = (
-        f"Gideon preview only | sources {REVISION}\n"
+        f"Gideon preview only | sources {revision}\n"
         "LF, UTF-8. ingress_bridge: ProcessSignal only. preview_repository: memory only.\n"
         "SHA-256\n" + _digest(files)
     ).encode()
