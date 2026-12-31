@@ -7,9 +7,9 @@ import sys
 import pytest
 
 
-def run_demo(*args):
+def run_demo(*args, module="gideon.preview_demo"):
     return subprocess.run(
-        [sys.executable, "-B", "-S", "-m", "gideon.preview_demo", *args],
+        [sys.executable, "-B", "-S", "-m", module, *args],
         cwd=Path(__file__).resolve().parents[1],
         stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=10,
     )
@@ -89,3 +89,25 @@ def test_portable_demo_from_clean_directory(tmp_path):
     after = {p.relative_to(tmp_path).as_posix(): p.read_bytes()
              for p in tmp_path.rglob("*") if p.is_file()}
     assert after == before
+
+
+def test_virtual_schedule_command_and_rejected_apply():
+    module = "gideon.preview_schedule"
+    run = run_demo(module=module)
+    assert run.returncode == 0 and not run.stderr
+    assert "Только предпросмотр расписания" in run.stdout
+    assert "Явный старт на минуте 41." in run.stdout
+    assert [line.strip() for line in run.stdout.splitlines() if "мин |" in line] == [
+        "0 мин | новых отметок нет",
+        "5 мин | отметка 5",
+        "23 мин | отметка 20, пропущено без повтора — 2",
+        "23 мин | новых отметок нет",
+        "41 мин | новых отметок нет",
+        "45 мин | новых отметок нет",
+        "46 мин | отметка 46",
+    ]
+    help_text = run_demo("--help", module=module)
+    assert help_text.returncode == 0 and "без таймера" in help_text.stdout
+    error = run_demo("--apply", "private-marker", module=module)
+    assert error.returncode == 2 and not error.stdout
+    assert "private-marker" not in error.stderr and "Traceback" not in error.stderr
