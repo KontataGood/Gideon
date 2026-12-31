@@ -20,6 +20,16 @@ class RequestTimedOut(TimeoutError):
     """The shared monotonic deadline has elapsed."""
 
 
+def _sample(clock: Callable[[], float]) -> float | None:
+    try:
+        now = clock()
+        if type(now) in (int, float) and isfinite(now):
+            return now
+    except Exception:
+        pass
+    return None
+
+
 class RequestControl:
     def __init__(
         self, *, timeout: float | None = None, clock: Callable[[], float] = monotonic,
@@ -30,7 +40,9 @@ class RequestControl:
             raise ValueError("Expected a positive finite timeout in seconds.")
         self._clock = clock
         self._admitted_timeout = timeout
-        self._started_at = None if timeout is None else clock()
+        self._started_at = None if timeout is None else _sample(clock)
+        if timeout is not None and self._started_at is None:
+            raise RequestTimedOut()
         self._deadline = None if timeout is None else self._started_at + timeout
         self._last_tick = self._started_at
         self._timing = Lock()
@@ -79,13 +91,13 @@ class RequestControl:
             if lower is None:
                 raise RequestTimedOut()
         # Do not hold a request lock across the injected clock.
-        now = self._clock()
+        now = _sample(self._clock)
         # Cancellation can complete while the clock is being sampled, before
         # a scheduled task.cancel callback gets a chance to run.
         if self._cancelled.is_set():
             raise RequestCancelled()
         with self._timing:
-            if self._last_tick is None or not isfinite(now) or now < lower:
+            if self._last_tick is None or now is None or now < lower:
                 self._last_tick = None
                 raise RequestTimedOut()
             # Concurrent samples may finish out of order. Never restore budget.
