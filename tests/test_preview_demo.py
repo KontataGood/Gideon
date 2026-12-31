@@ -230,3 +230,55 @@ def test_private_preview_install(tmp_path, capsys):
     run("-c", absent)
     assert not (site / (WHEEL_STEM + ".dist-info")).exists()
     assert wheel.read_bytes() == data
+
+
+def test_private_delivery(tmp_path, capsys):
+    import os
+    from hashlib import sha256
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    from tests._demo_bundle import build_private_bundle, WHEEL_NAME
+
+    data = build_private_bundle(Path(__file__).resolve().parents[1])
+    with capsys.disabled():
+        print("Private bundle SHA256", sha256(data).hexdigest(), flush=True)
+    with ZipFile(BytesIO(data)) as archive:
+        assert sorted(archive.namelist()) == sorted(
+            ["run_preview.py", WHEEL_NAME, "README.txt", "SHA256SUMS.txt"])
+        archive.extractall(tmp_path)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    for line in before["SHA256SUMS.txt"].decode().splitlines():
+        digest, name = line.split("  ")
+        assert sha256(before[name]).hexdigest() == digest
+
+    env = {"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}
+    env.update(TMPDIR=str(tmp_path), TEMP=str(tmp_path), TMP=str(tmp_path))
+
+    def launch(**extra):
+        return subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "run_preview.py"],
+            cwd=tmp_path, env={**env, **extra}, stdin=subprocess.DEVNULL,
+            capture_output=True, encoding="utf-8", timeout=120,
+        )
+
+    assert launch(VIRTUAL_ENV=str(tmp_path)).returncode == 2
+    assert launch(CONDA_PREFIX=str(tmp_path)).returncode == 2
+    result = launch()
+    assert result.returncode == 0 and not result.stderr, result.stdout
+    for _, _, summary in _demo_cases(True):
+        assert summary in result.stdout
+    assert result.stdout.rstrip().endswith("Временное окружение удалено.")
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+    from tests.run_preview import _run_demo
+    existing = tmp_path / "venv"
+    existing.mkdir()
+    marker = existing / "keep"
+    marker.write_bytes(b"unchanged")
+    with pytest.raises(FileExistsError):
+        _run_demo(tmp_path, before[WHEEL_NAME])
+    (tmp_path / WHEEL_NAME).write_bytes(b"invalid")
+    refused = launch()
+    assert refused.returncode == 2 and "Контрольная сумма" in refused.stdout
+    assert marker.read_bytes() == b"unchanged"
