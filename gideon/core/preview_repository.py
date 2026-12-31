@@ -169,6 +169,7 @@ class StoredSelection:
     snapshot: PreviewSnapshot
     _raw: bytes = field(repr=False)
     _session: object = field(repr=False)
+    _issued: PreviewSnapshot | None = field(default=None, repr=False)
 
 
 class StoredPreviews:
@@ -194,11 +195,12 @@ class StoredPreviews:
         with self._gate:
             if session is not self._session:
                 raise RevisionConflict("Preview changed during selection")
-        return StoredSelection(snapshot, raw, session)
+        return StoredSelection(snapshot, raw, session, snapshot)
 
     def replace_selected(self, raw: bytes, *, selected: StoredSelection) -> PreviewSnapshot:
         """Compare against the original read, even if a later read has the same revision."""
-        if type(selected) is not StoredSelection:
+        if (type(selected) is not StoredSelection or selected._issued is None
+                or selected.snapshot is not selected._issued):
             raise RevisionConflict("Foreign preview selection")
         revision = selected.snapshot.revision
         _validate_revision(revision)
