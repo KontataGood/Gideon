@@ -67,7 +67,25 @@ def _edited(entries: tuple[PreviewEntry, ...], edit: RuleEdit) -> bytes:
     return encode_preview_set(tuple(updated))
 
 
+def _disabled_set(raw: bytes) -> tuple[PreviewEntry, ...]:
+    return tuple(
+        PreviewEntry(entry.id, replace(entry.preview, enabled=False))
+        for entry in decode_preview_set(raw)
+    )
+
+
 class PreviewRepository:
+    @classmethod
+    def draft_from_single(cls, raw: bytes, *, entry_id: str) -> "PreviewRepository":
+        """Start at revision zero without a seed rule or inherited enablement."""
+        preview = replace(decode_preview(raw), enabled=False)
+        return cls(encode_preview_set((PreviewEntry(entry_id, preview),)))
+
+    @classmethod
+    def draft_from_set(cls, raw: bytes) -> "PreviewRepository":
+        """Import a complete disabled draft, preserving IDs and document order."""
+        return cls(encode_preview_set(_disabled_set(raw)))
+
     def __init__(self, initial: bytes):
         self._current = PreviewSnapshot(0, decode_preview_set(initial))
         self._lock = Lock()
@@ -97,10 +115,7 @@ class PreviewRepository:
         base = self.snapshot()
         if base.revision != expected_revision:
             raise RevisionConflict("Preview revision changed")
-        additions = tuple(
-            PreviewEntry(entry.id, replace(entry.preview, enabled=False))
-            for entry in decode_preview_set(raw)
-        )
+        additions = _disabled_set(raw)
         combined = encode_preview_set(base.entries + additions)
         return self.replace(combined, expected_revision=expected_revision)
 
