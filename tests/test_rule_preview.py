@@ -1831,6 +1831,8 @@ def test_selected_write_compares_original_bytes_and_session():
 
     # Even a semantically equivalent re-encoding changes the trusted pair.
     for changed in (encode_preview_set(entries(3)), original + b" "):
+        slot.record = (7, original)
+        selected = owner.select()
         slot.record = (7, changed)
         with pytest.raises(RevisionConflict):
             owner.replace_selected(replacement, selected=selected)
@@ -1841,4 +1843,55 @@ def test_selected_write_compares_original_bytes_and_session():
     with pytest.raises(RevisionConflict):
         owner.replace_selected(original, selected=fresh)
     assert slot.record == (8, replacement)
-    assert slot.attempts == 4
+    assert slot.attempts == 3  # stale reuse never reaches the port
+
+
+@pytest.mark.parametrize("lost_ack", [False, True])
+def test_owner_write_fences_restored_pair_and_overlapping_read(lost_ack):
+    original = (7, encode_preview_set(entries(1)))
+    replacement = encode_preview_set(entries(2))
+
+    class Slot:
+        record = original
+        attempts = 0
+        on_read = None
+
+        def read(self):
+            observed = self.record
+            if self.on_read:
+                callback, self.on_read = self.on_read, None
+                callback()
+            return observed
+
+        def compare_exchange(self, expected, proposed):
+            self.attempts += 1
+            assert self.record == expected
+            self.record = proposed
+            if self.attempts == 1:
+                with pytest.raises(RevisionConflict):
+                    owner.select()
+                if lost_ack:
+                    raise OSError
+            return True
+
+    slot = Slot()
+    owner = StoredPreviews(slot)
+    stale = owner.select()
+
+    def write_and_restore():
+        if lost_ack:
+            with pytest.raises(UnconfirmedWrite):
+                owner.replace_selected(replacement, selected=owner.select())
+        else:
+            owner.replace(replacement, expected_revision=7)
+        assert slot.record == (8, replacement)
+        slot.record = original  # synthetic rollback, same revision AND bytes
+
+    slot.on_read = write_and_restore
+    with pytest.raises(RevisionConflict):
+        owner.select()
+    with pytest.raises(RevisionConflict):
+        owner.replace_selected(replacement, selected=stale)
+    assert slot.attempts == 1 and slot.record == original
+    assert owner.replace_selected(replacement, selected=owner.select()).revision == 8
+    assert slot.attempts == 2
