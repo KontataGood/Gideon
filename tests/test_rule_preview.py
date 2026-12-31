@@ -2196,3 +2196,21 @@ def test_late_recovery_never_revives_retired_generation(cut):
         owner.reconcile_current(lost.value)
     assert slot.read.call_count == reads + (cut == "read")
     assert slot.compare_exchange.call_count == (2 if cut == "superseded" else 1)
+
+
+def test_shallow_copy_cannot_reuse_retired_owner_selection():
+    from copy import copy
+    from unittest.mock import Mock
+
+    raw = encode_preview_set(entries(1))
+    slot = Mock()
+    slot.read.return_value = (7, raw)
+    slot.compare_exchange.return_value = True
+    owner = StoredPreviews(slot)
+    selected = owner.select()
+    duplicate = copy(owner)
+    owner.invalidate_selections()
+    with pytest.raises(RevisionConflict):
+        duplicate.replace_selected(raw, selected=selected)
+    slot.compare_exchange.assert_not_called()
+    assert owner.replace_selected(raw, selected=owner.select()).revision == 8
