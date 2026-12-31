@@ -2214,3 +2214,36 @@ def test_shallow_copy_cannot_reuse_retired_owner_selection():
         duplicate.replace_selected(raw, selected=selected)
     slot.compare_exchange.assert_not_called()
     assert owner.replace_selected(raw, selected=owner.select()).revision == 8
+
+
+@pytest.mark.parametrize("single", [True, False])
+def test_first_import_starts_disabled_without_seed_rule(single):
+    first = PreviewEntry("first", ProcessStartedPreview("Example", "demo", True))
+    second = PreviewEntry("second", first.preview)
+    if single:
+        raw = encode_preview(first.preview)
+        repo = PreviewRepository.draft_from_single(raw, entry_id=first.id)
+    else:
+        raw = encode_preview_set((second, first))
+        repo = PreviewRepository.draft_from_set(raw)
+        assert PreviewRepository(raw).snapshot().entries == (second, first)
+    base = repo.snapshot()
+    assert base.revision == 0
+    assert tuple(e.id for e in base.entries) == (("first",) if single else ("second", "first"))
+    assert all(not e.preview.enabled for e in base.entries)
+    assert decode_preview_set(repo.export_current(base)) == base.entries
+    event = Event(ProcessSignal.PROCESS_STARTED, {"process": "demo"})
+    assert evaluate_current(repo, base, event).matched_ids == ()
+    enabled = repo.edit(SetEnabled("first", True), expected_revision=0)
+    assert evaluate_current(repo, enabled, event).matched_ids == ("first",)
+
+
+def test_first_import_does_not_guess_format_or_accept_invalid_id():
+    preview = ProcessStartedPreview("Example", "demo", True)
+    single = encode_preview(preview)
+    with pytest.raises(ValueError):
+        PreviewRepository.draft_from_single(single, entry_id="../first")
+    with pytest.raises(ValueError):
+        PreviewRepository.draft_from_set(single)
+    with pytest.raises(ValueError):
+        PreviewRepository.draft_from_single(encode_preview_set(entries(1)), entry_id="first")
