@@ -42,3 +42,13 @@ jobs:
       - run: python -m pytest -q tests/test_interval_preview.py tests/test_rule_preview.py tests/test_event_contract.py tests/test_event_ingress.py tests/test_isolation.py tests/test_transport_shutdown.py tests/test_request_queue.py::test_composed_ollama_sdk_shutdown
         env:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+      - name: Stage 1 clock and cancellation regressions
+        run: >-
+          python -m pytest -v
+          tests/test_permissions.py::test_expired_permit_cannot_revive_after_clock_rollback
+          tests/test_permissions.py::test_clock_fault_retires_grants_during_confirmation
+          tests/test_request_queue.py::test_factory_task_cancellation_skips_send_and_closes_client
+          tests/test_request_queue.py::test_partial_clock_rollback_cannot_restore_queue_budget
+          tests/test_request_queue.py::test_timed_out_control_stays_expired
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
