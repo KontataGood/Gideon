@@ -119,6 +119,20 @@ class PreviewRepository:
         combined = encode_preview_set(base.entries + additions)
         return self.replace(combined, expected_revision=expected_revision)
 
+    def preview_edit(self, change: RuleEdit, *, selected: PreviewSnapshot) -> bytes:
+        """Return canonical v1 candidate bytes for evaluation without committing."""
+        if self.snapshot() is not selected:
+            raise RevisionConflict("Preview selection changed")
+        raw = _edited(selected.entries, change)
+        if self.snapshot() is not selected:
+            raise RevisionConflict("Preview selection changed")
+        return raw
+
+    def edit_selected(self, change: RuleEdit, *, selected: PreviewSnapshot) -> PreviewSnapshot:
+        """Apply an explicit edit only to the selected in-memory draft."""
+        raw = self.preview_edit(change, selected=selected)
+        return self.replace(raw, expected_revision=selected.revision)
+
     def edit(self, change: RuleEdit, *, expected_revision: int) -> PreviewSnapshot:
         _validate_revision(expected_revision)
         base = self.snapshot()

@@ -2247,3 +2247,56 @@ def test_first_import_does_not_guess_format_or_accept_invalid_id():
         PreviewRepository.draft_from_set(single)
     with pytest.raises(ValueError):
         PreviewRepository.draft_from_single(encode_preview_set(entries(1)), entry_id="first")
+
+
+def test_compare_edit_matches_before_explicit_apply_to_selected_draft():
+    raw = encode_preview(ProcessStartedPreview("Demo", "demo", True))
+    repo = PreviewRepository.draft_from_single(raw, entry_id="first")
+    other = PreviewRepository.draft_from_single(raw, entry_id="first")
+    base = repo.snapshot()
+    foreign = other.snapshot()
+    assert base == foreign and base is not foreign
+    event = Event(ProcessSignal.PROCESS_STARTED, {"process": "demo"})
+    change = SetEnabled("first", True)
+    candidate = repo.preview_edit(change, selected=base)
+    assert evaluate_current(repo, base, event) == SnapshotEvaluation(
+        0, EvaluationStatus.EVALUATED, ())
+    assert evaluate_preview(candidate, event) == Evaluation(EvaluationStatus.EVALUATED, ("first",))
+    assert repo.snapshot() is base
+    with pytest.raises(RevisionConflict):
+        other.edit_selected(change, selected=base)
+    assert other.snapshot() is foreign
+    with pytest.raises(ValueError):
+        repo.preview_edit(DeleteRule("first"), selected=base)
+    assert repo.snapshot() is base
+    applied = repo.edit_selected(change, selected=base)
+    assert applied.revision == 1 and repo.export_current(applied) == candidate
+    with pytest.raises(RevisionConflict):
+        repo.edit_selected(change, selected=base)
+
+
+@pytest.mark.parametrize("phase", ["preview", "apply"])
+def test_selected_edit_conflict_preserves_intervening_winner(monkeypatch, phase):
+    from gideon.core import preview_repository
+
+    repo = PreviewRepository(encode_preview_set(entries(1)))
+    base = repo.snapshot()
+    winner = encode_preview_set(entries(2))
+    commit = repo.replace
+    edit = preview_repository._edited
+
+    def during_preview(items, change):
+        commit(winner, expected_revision=0)
+        return edit(items, change)
+
+    def during_apply(raw, *, expected_revision):
+        commit(winner, expected_revision=0)
+        return commit(raw, expected_revision=expected_revision)
+
+    if phase == "preview":
+        monkeypatch.setattr(preview_repository, "_edited", during_preview)
+    else:
+        monkeypatch.setattr(repo, "replace", during_apply)
+    with pytest.raises(RevisionConflict):
+        repo.edit_selected(SetEnabled("item-0", True), selected=base)
+    assert repo.snapshot() == PreviewSnapshot(1, entries(2))
