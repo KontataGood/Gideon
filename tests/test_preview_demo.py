@@ -323,3 +323,52 @@ finally:
     refused = launch()
     assert refused.returncode == 2 and "Контрольная сумма" in refused.stdout
     assert marker.read_bytes() == b"unchanged"
+
+
+def test_preview_stdin_only_reports_aggregate_counts():
+    from gideon.core.rule_preview import PreviewEntry, ProcessStartedPreview, encode_preview_set
+
+    def entry(i):
+        return PreviewEntry(f"private-{i}", ProcessStartedPreview(
+            "HiddenMarker", "demo.exe" if i < 2 else "hidden.exe", i % 2 == 0))
+
+    raw = encode_preview_set(tuple(entry(i) for i in range(16)))
+    command = [sys.executable, "-B", "-S", "-m", "gideon.preview_stdin"]
+    root = Path(__file__).resolve().parents[1]
+
+    def run(data, *args):
+        result = subprocess.run([*command, *args], cwd=root, input=data,
+                                capture_output=True, timeout=15)
+        output = result.stdout + result.stderr
+        for marker in (b"private-", b"HiddenMarker", b"hidden.exe", b"Traceback"):
+            assert marker not in output
+        return result
+
+    full = raw.ljust(8192)
+    ok = run(full)
+    assert ok.returncode == 0 and not ok.stderr
+    assert "Правил: 16. Все выключены. Совпадений: 0." in ok.stdout.decode()
+    assert "по одному: 2." in ok.stdout.decode()
+    assert run(raw, "private-path").returncode == 2
+    for invalid in (b"", b"\xff", full + b" ", raw[:-1], b'{"version":2,"rules":[]}',
+                    b'{"version":1,' + raw[1:], raw[:-1] + b',"actions":["HiddenMarker"]}'):
+        refused = run(invalid)
+        assert refused.returncode == 2 and not refused.stdout and refused.stderr
+
+
+def test_preview_stdin_stalled_pipe_has_no_partial_result():
+    with subprocess.Popen(
+        [sys.executable, "-B", "-S", "-m", "gideon.preview_stdin"],
+        cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as process:
+        try:
+            process.stdin.write(b'{"private-marker":')
+            process.stdin.flush()
+            assert process.wait(timeout=20) == 3
+            assert not process.stdout.read()
+            assert process.stderr.read().decode().strip() == "Время чтения истекло."
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
