@@ -50,3 +50,42 @@ def test_demo_refuses_invalid_result_without_partial_output(monkeypatch, capsys)
     out, err = capsys.readouterr()
     assert not out and "Не удалось проверить черновик" in err
     assert "private-marker" not in err
+
+
+def test_portable_demo_from_clean_directory(tmp_path):
+    from hashlib import sha256
+    from io import BytesIO
+    import os
+    from zipfile import ZipFile
+
+    from tests._demo_bundle import SOURCES, build_demo
+
+    payload = build_demo(Path(__file__).resolve().parents[1])
+    assert sha256(payload).hexdigest() == "44a427ee412d684a37b6de118a51a6d598f1f1da63f8f203d20a7f75821f7e05"
+    expected = {*SOURCES, "README.txt", "MANIFEST.txt"}
+    with ZipFile(BytesIO(payload)) as archive:
+        assert len(archive.namelist()) == len(expected)
+        assert set(archive.namelist()) == expected
+        archive.extractall(tmp_path)
+    before = {name: (tmp_path / name).read_bytes() for name in expected}
+    for line in before["MANIFEST.txt"].decode().splitlines()[3:]:
+        digest, name = line.split("  ")
+        assert sha256(before[name]).hexdigest() == digest
+
+    env = {"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}
+    for args, summary in [
+        ([], "0. Совпадения: нет."),
+        (["--apply"], "1. Совпадения: demo-start."),
+        ([], "0. Совпадения: нет."),
+    ]:
+        result = subprocess.run(
+            [sys.executable, "-B", "-S", "-m", "gideon.preview_demo", *args],
+            cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+            encoding="utf-8", timeout=10,
+        )
+        assert result.returncode == 0 and not result.stderr
+        assert "Только предпросмотр" in result.stdout
+        assert "Итоговая ревизия: " + summary in result.stdout
+    after = {p.relative_to(tmp_path).as_posix(): p.read_bytes()
+             for p in tmp_path.rglob("*") if p.is_file()}
+    assert after == before
