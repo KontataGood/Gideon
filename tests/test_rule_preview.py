@@ -1956,3 +1956,33 @@ def test_identical_selected_writers_during_lost_ack():
             writer.result(timeout=3)
     assert lost.value.reconcile().state is SlotState.EXPECTED
     assert slot.attempts == 1
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_port_exception_preserves_reconciliation_without_replay(committed):
+    from unittest.mock import Mock
+
+    slot = Mock()
+    old = (1, encode_preview_set(entries(1)))
+    candidate = encode_preview_set(entries(2))
+    slot.read.return_value = old
+
+    def fail(expected, replacement):
+        if committed:
+            slot.read.return_value = replacement
+        raise RuntimeError("synthetic adapter detail")
+
+    slot.compare_exchange.side_effect = fail
+    owner = StoredPreviews(slot)
+    selection = owner.select()
+    with pytest.raises(UnconfirmedWrite) as lost:
+        owner.replace_selected(candidate, selected=selection)
+    assert "synthetic adapter detail" not in str(lost.value)
+    assert lost.value.__context__ is None
+    assert slot.read.call_count == 1
+    observation = lost.value.reconcile()
+    assert observation.state is (SlotState.EXPECTED if committed else SlotState.PREVIOUS)
+    assert observation.snapshot == owner.snapshot()
+    with pytest.raises(RevisionConflict):
+        owner.replace_selected(candidate, selected=selection)
+    slot.compare_exchange.assert_called_once_with(old, (2, candidate))

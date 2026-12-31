@@ -232,7 +232,8 @@ class StoredPreviews:
             self._writing += 1
         try:
             committed = self._store.compare_exchange(previous, expected)
-        except OSError:
+        except Exception:
+            # A port failure cannot tell us whether the write took effect.
             committed = None
         finally:
             with self._gate:
