@@ -175,24 +175,36 @@ class StoredPreviews:
     def __init__(self, store: PreviewStore):
         self._store = store
         self._session = object()
+        self._gate = Lock()
+        self._writing = 0
 
     def snapshot(self) -> PreviewSnapshot:
-        return self.select().snapshot
-
-    def select(self) -> StoredSelection:
         revision, raw = self._store.read()
         _validate_revision(revision)
-        return StoredSelection(PreviewSnapshot(revision, decode_preview_set(raw)), raw, self._session)
+        return PreviewSnapshot(revision, decode_preview_set(raw))
+
+    def select(self) -> StoredSelection:
+        with self._gate:
+            if self._writing:
+                raise RevisionConflict("Preview write in progress")
+            session = self._session
+        revision, raw = self._store.read()
+        _validate_revision(revision)
+        snapshot = PreviewSnapshot(revision, decode_preview_set(raw))
+        with self._gate:
+            if session is not self._session:
+                raise RevisionConflict("Preview changed during selection")
+        return StoredSelection(snapshot, raw, session)
 
     def replace_selected(self, raw: bytes, *, selected: StoredSelection) -> PreviewSnapshot:
         """Compare against the original read, even if a later read has the same revision."""
-        if type(selected) is not StoredSelection or selected._session is not self._session:
+        if type(selected) is not StoredSelection:
             raise RevisionConflict("Foreign preview selection")
         revision = selected.snapshot.revision
         _validate_revision(revision)
         if decode_preview_set(selected._raw) != selected.snapshot.entries:
             raise RevisionConflict("Invalid preview selection")
-        return self._commit(decode_preview_set(raw), (revision, selected._raw))
+        return self._commit(decode_preview_set(raw), (revision, selected._raw), selected)
 
     def replace(self, raw: bytes, *, expected_revision: int) -> PreviewSnapshot:
         _validate_revision(expected_revision)
@@ -204,13 +216,25 @@ class StoredPreviews:
         decode_preview_set(old)
         return self._commit(entries, (revision, old))
 
-    def _commit(self, entries: tuple[PreviewEntry, ...], previous: tuple[int, bytes]) -> PreviewSnapshot:
+    def _commit(
+        self, entries: tuple[PreviewEntry, ...], previous: tuple[int, bytes],
+        selected: StoredSelection | None = None,
+    ) -> PreviewSnapshot:
         revision, _ = previous
         expected = (revision + 1, encode_preview_set(entries))
+        # Consume the local generation before any port call, even on lost ACK.
+        with self._gate:
+            if selected is not None and selected._session is not self._session:
+                raise RevisionConflict("Stale or foreign preview selection")
+            self._session = object()
+            self._writing += 1
         try:
             committed = self._store.compare_exchange(previous, expected)
         except OSError:
             committed = None
+        finally:
+            with self._gate:
+                self._writing -= 1
         if committed is False:
             raise RevisionConflict("Preview revision changed")
         if committed is not True:
