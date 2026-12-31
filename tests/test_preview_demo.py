@@ -182,7 +182,7 @@ def _demo_cases(v2):
     return cases
 
 
-def test_private_preview_install(tmp_path):
+def test_private_preview_install(tmp_path, capsys):
     import os
     from hashlib import sha256
     from io import BytesIO
@@ -195,7 +195,8 @@ def test_private_preview_install(tmp_path):
     data = build_preview_wheel(root)
     assert build_preview_wheel(root) == data
     wheel.write_bytes(data)
-    print("Preview wheel SHA256", sha256(data).hexdigest())
+    with capsys.disabled():
+        print("Preview wheel SHA256", sha256(data).hexdigest(), flush=True)
     with ZipFile(BytesIO(data)) as archive:
         names = {WHEEL_STEM + ".dist-info/" + n for n in ("METADATA", "WHEEL", "RECORD")}
         assert sorted(archive.namelist()) == sorted(names.union(V2_SOURCES))
