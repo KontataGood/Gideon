@@ -110,6 +110,9 @@ class AsyncTransport(Generic[C]):
                     checkpoint()
                     if self._loop.time() >= deadline:
                         raise TimeoutError()
+                    # The synchronous factory can request cancellation before asyncio yields.
+                    if task is not None and task.cancelling():
+                        raise asyncio.CancelledError()
                     result = await send(client)
             finally:
                 await _close(client)
