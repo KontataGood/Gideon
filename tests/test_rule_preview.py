@@ -2092,3 +2092,30 @@ def test_explicit_revision_ceiling_precedes_cas_and_survives_lost_ack(limit):
     with pytest.raises(ValueError):
         owner.replace_selected(raw, selected=selected)
     slot.compare_exchange.assert_called_once_with((limit - 1, raw), (limit, raw))
+
+
+def test_recovery_requires_two_valid_adjacent_records_before_read():
+    from unittest.mock import Mock
+
+    slot = Mock()
+    raw = encode_preview_set(entries(1))
+    old, new = (0, raw), (1, raw)
+    slot.read.return_value = new
+    for previous, expected in (
+        (old, (True, raw)), ((False, raw), new), (old, (1, bytearray(raw))),
+        (old, [1, raw]), (old, old), (new, old), (old, (2, raw)),
+        ((0, b"{"), new), (old, (1, raw.ljust(8193))),
+    ):
+        with pytest.raises(ValueError):
+            UnconfirmedWrite(slot, previous, expected)
+    with pytest.raises(ValueError):
+        UnconfirmedWrite(slot, old, new, max_revision=0)
+    assert slot.mock_calls == []
+
+    # A valid noncanonical previous record is compared byte for byte.
+    previous = (0, raw + b" ")
+    slot.read.return_value = previous
+    recovery = UnconfirmedWrite(slot, previous, new)
+    assert recovery.reconcile().state is SlotState.PREVIOUS
+    slot.read.assert_called_once_with()
+    slot.compare_exchange.assert_not_called()

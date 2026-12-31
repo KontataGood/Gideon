@@ -132,7 +132,10 @@ class PreviewStore(Protocol):
 
 
 def _read_record(store: PreviewStore, maximum: int | None) -> tuple[int, bytes]:
-    record = store.read()
+    return _checked_record(store.read(), maximum)
+
+
+def _checked_record(record: tuple[int, bytes], maximum: int | None) -> tuple[int, bytes]:
     if type(record) is not tuple or len(record) != 2:
         raise ValueError("Invalid preview record")
     revision, raw = record
@@ -165,8 +168,12 @@ class UnconfirmedWrite(Exception):
         self._max_revision = max_revision
         super().__init__("Read preview state before another update")
         self._store = store
-        self._previous = previous
-        self._expected = expected
+        self._previous = _checked_record(previous, max_revision)
+        self._expected = _checked_record(expected, max_revision)
+        if expected[0] != previous[0] + 1:
+            raise ValueError("Invalid preview revision transition")
+        decode_preview_set(previous[1])
+        decode_preview_set(expected[1])
 
     def reconcile(self) -> Reconciliation:
         revision, raw = _read_record(self._store, self._max_revision)
