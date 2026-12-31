@@ -84,6 +84,10 @@ class LocalPermissions:
                 return now
         except Exception:
             pass
+        except BaseException:
+            # An interrupted time check must not leave a confirmed permit reusable.
+            self._grants.clear()
+            raise
         self._grants.clear()
         return None
 
