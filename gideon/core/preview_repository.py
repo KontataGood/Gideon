@@ -19,8 +19,8 @@ class PreviewSnapshot(NamedTuple):
     entries: tuple[PreviewEntry, ...]
 
 
-def _validate_revision(revision: int) -> None:
-    if type(revision) is not int or revision < 0:
+def _validate_revision(revision: int, maximum: int | None = None) -> None:
+    if type(revision) is not int or revision < 0 or (maximum is not None and revision > maximum):
         raise ValueError("Invalid expected revision")
 
 
@@ -131,12 +131,12 @@ class PreviewStore(Protocol):
         ...
 
 
-def _read_record(store: PreviewStore) -> tuple[int, bytes]:
+def _read_record(store: PreviewStore, maximum: int | None) -> tuple[int, bytes]:
     record = store.read()
     if type(record) is not tuple or len(record) != 2:
         raise ValueError("Invalid preview record")
     revision, raw = record
-    _validate_revision(revision)
+    _validate_revision(revision, maximum)
     if type(raw) is not bytes:
         raise ValueError("Invalid preview payload")
     return record
@@ -156,14 +156,20 @@ class Reconciliation(NamedTuple):
 class UnconfirmedWrite(Exception):
     """Observe the original slot once per explicit call, without writing."""
 
-    def __init__(self, store: PreviewStore, previous: tuple[int, bytes], expected: tuple[int, bytes]):
+    def __init__(
+        self, store: PreviewStore, previous: tuple[int, bytes], expected: tuple[int, bytes],
+        *, max_revision: int | None = None,
+    ):
+        if max_revision is not None:
+            _validate_revision(max_revision)
+        self._max_revision = max_revision
         super().__init__("Read preview state before another update")
         self._store = store
         self._previous = previous
         self._expected = expected
 
     def reconcile(self) -> Reconciliation:
-        revision, raw = _read_record(self._store)
+        revision, raw = _read_record(self._store, self._max_revision)
         snapshot = PreviewSnapshot(revision, decode_preview_set(raw))
         if (revision, raw) == self._expected:
             return Reconciliation(SlotState.EXPECTED, snapshot)
@@ -183,14 +189,17 @@ class StoredSelection:
 
 
 class StoredPreviews:
-    def __init__(self, store: PreviewStore):
+    def __init__(self, store: PreviewStore, *, max_revision: int | None = None):
+        if max_revision is not None:
+            _validate_revision(max_revision)
+        self._max_revision = max_revision
         self._store = store
         self._session = object()
         self._gate = Lock()
         self._writing = 0
 
     def snapshot(self) -> PreviewSnapshot:
-        revision, raw = _read_record(self._store)
+        revision, raw = _read_record(self._store, self._max_revision)
         return PreviewSnapshot(revision, decode_preview_set(raw))
 
     def invalidate_selections(self) -> None:
@@ -203,7 +212,7 @@ class StoredPreviews:
             if self._writing:
                 raise RevisionConflict("Preview write in progress")
             session = self._session
-        revision, raw = _read_record(self._store)
+        revision, raw = _read_record(self._store, self._max_revision)
         snapshot = PreviewSnapshot(revision, decode_preview_set(raw))
         with self._gate:
             if session is not self._session:
@@ -222,9 +231,9 @@ class StoredPreviews:
         return self._commit(decode_preview_set(raw), (revision, selected._raw), selected)
 
     def replace(self, raw: bytes, *, expected_revision: int) -> PreviewSnapshot:
-        _validate_revision(expected_revision)
+        _validate_revision(expected_revision, self._max_revision)
         entries = decode_preview_set(raw)
-        revision, old = _read_record(self._store)
+        revision, old = _read_record(self._store, self._max_revision)
         if revision != expected_revision:
             raise RevisionConflict("Preview revision changed")
         decode_preview_set(old)
@@ -235,6 +244,7 @@ class StoredPreviews:
         selected: StoredSelection | None = None,
     ) -> PreviewSnapshot:
         revision, _ = previous
+        _validate_revision(revision + 1, self._max_revision)
         expected = (revision + 1, encode_preview_set(entries))
         # Consume the local generation before any port call, even on lost ACK.
         with self._gate:
@@ -253,5 +263,5 @@ class StoredPreviews:
         if committed is False:
             raise RevisionConflict("Preview revision changed")
         if committed is not True:
-            raise UnconfirmedWrite(self._store, previous, expected)
+            raise UnconfirmedWrite(self._store, previous, expected, max_revision=self._max_revision)
         return PreviewSnapshot(revision + 1, entries)
