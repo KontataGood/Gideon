@@ -72,6 +72,20 @@ class LocalPermissions:
         self._clock = clock
         self._lock = Lock()
         self._grants: dict[Scope, _Grant] = {}
+        self._last: float | None = None
+
+    def _now(self) -> float | None:
+        """Under the manager lock, invalidate grants on loss of clock continuity."""
+        try:
+            now = self._clock()
+            if (type(now) in (int, float) and isfinite(now)
+                    and (self._last is None or now >= self._last)):
+                self._last = now
+                return now
+        except Exception:
+            pass
+        self._grants.clear()
+        return None
 
     def grant(self, scope: Scope, seconds: int) -> None:
         if type(scope) is not Scope:
@@ -79,8 +93,8 @@ class LocalPermissions:
         if type(seconds) is not int or not 1 <= seconds <= self.MAX_SECONDS:
             raise ValueError("Invalid permission lifetime.")
         with self._lock:
-            now = self._clock()
-            if not isfinite(now):
+            now = self._now()
+            if now is None:
                 raise ValueError("Invalid clock reading.")
             self._grants = {s: g for s, g in self._grants.items() if now < g.expires_at}
             self._grants[scope] = _Grant(now + seconds)
@@ -92,7 +106,9 @@ class LocalPermissions:
     def active(self) -> tuple[tuple[Scope, int], ...]:
         """Trusted local display only. Never use this snapshot for authorization."""
         with self._lock:
-            now = self._clock()
+            now = self._now()
+            if now is None:
+                return ()
             return tuple(
                 (scope, ceil(grant.expires_at - now))
                 for scope, grant in self._grants.items()
@@ -106,7 +122,8 @@ class LocalPermissions:
             return None
         with self._lock:
             grant = self._grants.get(scope)
-            if grant is None or not self._clock() < grant.expires_at:
+            now = self._now()
+            if grant is None or now is None or now >= grant.expires_at:
                 return None
 
         # Never hold the lock across user interaction. Re-check the same
@@ -122,7 +139,8 @@ class LocalPermissions:
             with self._lock:
                 if used or self._grants.get(scope) is not grant:
                     return False
-                if not self._clock() < grant.expires_at:
+                now = self._now()
+                if now is None or now >= grant.expires_at:
                     return False
                 used = consume
                 return True
