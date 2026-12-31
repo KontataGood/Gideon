@@ -111,3 +111,22 @@ def test_virtual_schedule_command_and_rejected_apply():
     error = run_demo("--apply", "private-marker", module=module)
     assert error.returncode == 2 and not error.stdout
     assert "private-marker" not in error.stderr and "Traceback" not in error.stderr
+
+
+def test_schedule_compare_reports_latest_ticks_and_distinct_missed_counts():
+    module = "gideon.preview_schedule"
+    result = run_demo("--compare", module=module)
+    assert result.returncode == 0 and not result.stderr
+    assert "Только предпросмотр" in result.stdout
+    rows = [line.split("|") for line in result.stdout.splitlines() if line.lstrip()[:1].isdigit()]
+    assert [tuple(cell.strip() for cell in row) for row in rows] == [
+        ("5", "5", "—"),
+        ("12", "10", "10"),
+        ("23", "20", "20"),
+        ("23", "—", "—"),
+        ("30", "30", "30"),
+    ]
+    assert "интервал 5 мин — 2, интервал 10 мин — 0" in result.stdout
+    assert "--compare" in run_demo("--help", module=module).stdout
+    error = run_demo("--compare", "--apply", module=module)
+    assert error.returncode == 2 and not error.stdout
