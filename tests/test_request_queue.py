@@ -1260,3 +1260,49 @@ def test_stop_inside_queue_clock_cannot_strand_ticket(build, queues, during_swee
         release.set()
     assert queue.stop(timeout=3)
     send.assert_not_called()
+
+
+@pytest.mark.parametrize("sweep", [False, True])
+def test_clock_outside_queue_lock_allows_stop_and_cancel(build, queues, sweep):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import get_ident
+
+    inside, resume, active, release = Event(), Event(), Event(), Event()
+    submitter = None
+
+    def clock():
+        if get_ident() == submitter:
+            inside.set()
+            assert resume.wait(6)
+        return 0
+
+    queue = queues(workers=1, capacity=2, clock=clock)
+    send = Mock(return_value="unexpected")
+    late = build(send)[0]
+
+    def submit():
+        nonlocal submitter
+        submitter = get_ident()
+        return queue.submit(late.agent, "late", timeout=10)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            if sweep:
+                queue.submit(build(blocked(active, release))[0].agent, "active", timeout=10)
+                assert active.wait(2)
+                pending = queue.submit(build(send)[0].agent, "pending", timeout=10)
+            admission = pool.submit(submit)
+            assert inside.wait(2)
+            if sweep:
+                assert pool.submit(queue.cancel, pending.request_id).result(timeout=2)
+                assert pending.result()[1].reason == "cancelled"
+            assert pool.submit(queue.stop, timeout=0).result(timeout=2) is False
+        finally:
+            resume.set()
+            release.set()
+        with pytest.raises(Rejected, match="closed"):
+            admission.result(timeout=2)
+    assert queue.stop(timeout=3)
+    send.assert_not_called()
+    if sweep:
+        assert pending.result()[1].reason == "cancelled"

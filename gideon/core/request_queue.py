@@ -82,6 +82,7 @@ class RequestQueue:
         self._running: dict[str, _Job] = {}
         self._closed = False
         self._owned = False
+        self._admitting = 0
         self._unconfirmed: set[str] = set()
         self._workers: list[Thread] = []
         self._count = workers
@@ -105,23 +106,28 @@ class RequestQueue:
         with self._condition:
             if self._closed:
                 raise Rejected("closed")
-            # No timer thread. Reclaim expired slots before admission and
-            # recheck the same deadline at the worker's first checkpoint.
-            for key, pending in tuple(self._waiting.items()):
+            waiting = tuple(self._waiting.items())
+            self._admitting += 1
+        try:
+            # Injected clocks may block. Never hold the lifecycle lock across them.
+            for key, pending in waiting:
                 try:
                     pending.control.check()
                 except (RequestCancelled, RequestTimedOut):
-                    if key not in self._waiting:
-                        continue  # Reentrant cancel already completed this ticket.
-                    del self._waiting[key]
-                    pending.ticket._finish((None, Outcome("failed", "deadline", 0, 0)))
-            if self._closed:
-                raise Rejected("closed")
+                    with self._condition:
+                        if self._waiting.get(key) is pending:
+                            del self._waiting[key]
+                            pending.ticket._finish((None, Outcome("failed", "deadline", 0, 0)))
+            with self._condition:
+                if self._closed:
+                    raise Rejected("closed")
             limits = (timeout, agent.request_timeout)
             budget = min((v for v in limits if v is not None), default=None)
             job = _Job(agent, text, RequestControl(timeout=budget, clock=self._clock))
-            # An injected admission clock can re-enter stop or submit. Observe
-            # the final state before checking capacity and starting workers.
+        finally:
+            with self._condition:
+                self._admitting -= 1
+        with self._condition:
             if self._closed:
                 raise Rejected("closed")
             jobs = (*self._running.values(), *self._waiting.values())
@@ -211,4 +217,4 @@ class RequestQueue:
                 with self._condition:
                     self._unconfirmed.discard(key)
         with self._condition:
-            return not self._unconfirmed
+            return not self._unconfirmed and not self._admitting
