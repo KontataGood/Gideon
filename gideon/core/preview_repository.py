@@ -131,6 +131,17 @@ class PreviewStore(Protocol):
         ...
 
 
+def _read_record(store: PreviewStore) -> tuple[int, bytes]:
+    record = store.read()
+    if type(record) is not tuple or len(record) != 2:
+        raise ValueError("Invalid preview record")
+    revision, raw = record
+    _validate_revision(revision)
+    if type(raw) is not bytes:
+        raise ValueError("Invalid preview payload")
+    return record
+
+
 class SlotState(Enum):
     PREVIOUS = "previous"
     EXPECTED = "expected"
@@ -152,8 +163,7 @@ class UnconfirmedWrite(Exception):
         self._expected = expected
 
     def reconcile(self) -> Reconciliation:
-        revision, raw = self._store.read()
-        _validate_revision(revision)
+        revision, raw = _read_record(self._store)
         snapshot = PreviewSnapshot(revision, decode_preview_set(raw))
         if (revision, raw) == self._expected:
             return Reconciliation(SlotState.EXPECTED, snapshot)
@@ -180,8 +190,7 @@ class StoredPreviews:
         self._writing = 0
 
     def snapshot(self) -> PreviewSnapshot:
-        revision, raw = self._store.read()
-        _validate_revision(revision)
+        revision, raw = _read_record(self._store)
         return PreviewSnapshot(revision, decode_preview_set(raw))
 
     def invalidate_selections(self) -> None:
@@ -194,8 +203,7 @@ class StoredPreviews:
             if self._writing:
                 raise RevisionConflict("Preview write in progress")
             session = self._session
-        revision, raw = self._store.read()
-        _validate_revision(revision)
+        revision, raw = _read_record(self._store)
         snapshot = PreviewSnapshot(revision, decode_preview_set(raw))
         with self._gate:
             if session is not self._session:
@@ -216,8 +224,7 @@ class StoredPreviews:
     def replace(self, raw: bytes, *, expected_revision: int) -> PreviewSnapshot:
         _validate_revision(expected_revision)
         entries = decode_preview_set(raw)
-        revision, old = self._store.read()
-        _validate_revision(revision)
+        revision, old = _read_record(self._store)
         if revision != expected_revision:
             raise RevisionConflict("Preview revision changed")
         decode_preview_set(old)
