@@ -87,6 +87,10 @@ def build_demo(root: Path, *, v2: bool = False) -> bytes:
         "LF, UTF-8. ingress_bridge: ProcessSignal only. preview_repository: memory only.\n"
         "SHA-256\n" + _digest(files)
     ).encode()
+    return _archive(files)
+
+
+def _archive(files):
     stream = BytesIO()
     with ZipFile(stream, "w") as archive:
         for name, data in sorted(files.items()):
@@ -95,3 +99,34 @@ def build_demo(root: Path, *, v2: bool = False) -> bytes:
             info.external_attr = 0o100644 << 16
             archive.writestr(info, data)
     return stream.getvalue()
+
+
+WHEEL_STEM = "gideon_preview_demo-2.0.0.dev0"
+WHEEL_NAME = WHEEL_STEM + "-py3-none-any.whl"
+
+
+def build_preview_wheel(root: Path) -> bytes:
+    """Private CI fixture for an empty venv only. Shares the gideon namespace."""
+    from base64 import urlsafe_b64encode
+
+    payload = build_demo(root, v2=True)
+    if sha256(payload).hexdigest() != "b16a89832ae8288e8ac349ecdd48176be18bcc8ac5ec38f2b209b3c715e55df8":
+        raise ValueError("Unexpected preview archive")
+    with ZipFile(BytesIO(payload)) as source:
+        files = {name: source.read(name) for name in V2_SOURCES}
+
+    info = WHEEL_STEM + ".dist-info/"
+    files[info + "METADATA"] = (
+        b"Metadata-Version: 2.1\nName: gideon-preview-demo\nVersion: 2.0.0.dev0\n"
+        b"Requires-Python: >=3.12,<3.13\nSummary: Offline preview only\n\n"
+    )
+    files[info + "WHEEL"] = (
+        b"Wheel-Version: 1.0\nGenerator: preview-ci\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+    )
+    record = info + "RECORD"
+    rows = []
+    for name, data in sorted(files.items()):
+        digest = urlsafe_b64encode(sha256(data).digest()).rstrip(b"=").decode("ascii")
+        rows.append(f"{name},sha256={digest},{len(data)}\n")
+    files[record] = ("".join(rows) + record + ",,\n").encode("ascii")
+    return _archive(files)
