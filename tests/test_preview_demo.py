@@ -347,6 +347,22 @@ def test_preview_stdin_only_reports_aggregate_counts():
     from gideon.core.rule_preview import encode_preview
 
     single = encode_preview(entry(0).preview).ljust(4096)
+
+    def check_json(data, args, code, expected):
+        import json
+
+        result = run(data, *args)
+        assert result.returncode == code and not result.stderr
+        assert len(result.stdout.splitlines()) == 1 and len(result.stdout) <= 128
+        assert json.loads(result.stdout) == {"version": 1, **expected}
+
+    check_json(raw, ["--json"], 0, {"status": "ok", "rules": 16, "matches": 0, "possible": 2})
+    for args in (["--single", "--json"], ["--json", "--single"]):
+        check_json(single, args, 0, {"status": "ok", "rules": 1, "matches": 0, "possible": 1})
+    for data, args in ((raw[:-1], []), (raw, ["--single"]), (single, []),
+                       (raw, ["--json"]), (raw, ["private-marker"]), (raw.ljust(8193), [])):
+        check_json(data, ["--json", *args], 2, {"status": "rejected"})
+
     one = run(single, "--single")
     assert one.returncode == 0 and not one.stderr
     assert "Правил: 1. Все выключены. Совпадений: 0." in one.stdout.decode()
@@ -368,7 +384,7 @@ def test_preview_stdin_only_reports_aggregate_counts():
         assert refused.returncode == 2 and not refused.stdout and refused.stderr
 
 
-@pytest.mark.parametrize("args", [(), ("--single",)])
+@pytest.mark.parametrize("args", [(), ("--single",), ("--json",)])
 def test_preview_stdin_stalled_pipe_has_no_partial_result(args):
     with subprocess.Popen(
         [sys.executable, "-B", "-S", "-m", "gideon.preview_stdin", *args],
@@ -379,8 +395,14 @@ def test_preview_stdin_stalled_pipe_has_no_partial_result(args):
             process.stdin.write(b'{"private-marker":')
             process.stdin.flush()
             assert process.wait(timeout=20) == 3
-            assert not process.stdout.read()
-            assert process.stderr.read().decode().strip() == "Время чтения истекло."
+            if "--json" in args:
+                import json
+
+                assert json.loads(process.stdout.read()) == {"version": 1, "status": "timeout"}
+                assert not process.stderr.read()
+            else:
+                assert not process.stdout.read()
+                assert process.stderr.read().decode().strip() == "Время чтения истекло."
         finally:
             if process.poll() is None:
                 process.kill()
