@@ -821,3 +821,42 @@ def test_child_stop_waits_for_admitted_listener(family):
     with pytest.raises(Denied, match="closed"):
         bridge.forward_child(source, key, parent, first)
     assert seen == ["first"]
+
+
+def test_ingress_freezes_verified_kind_across_staging_and_child_clock():
+    reported = "PROCESS_STARTED"
+
+    class AdapterKind(Enum):
+        PROCESS_STARTED = 1
+        PROCESS_STOPPED = 2
+        OTHER = 3
+
+        @property
+        def name(self):
+            return reported
+
+    def tick():
+        nonlocal reported
+        reported = "PROCESS_STOPPED"
+        return 100
+
+    source = Source()
+    ingress = EventIngress(source, AdapterKind, clock=tick, capacity=2, ttl_ns=10,
+                           allow_children=True)
+    with pytest.raises(Denied, match="kind"):
+        ingress.prepare(source, AdapterKind.OTHER, "ProcessWatcher", {"process": "X"})
+    args = source, AdapterKind.PROCESS_STARTED, "ProcessWatcher", {"process": "A"}
+    key = ingress.prepare(*args)
+    reported = "PROCESS_STOPPED"
+    root = ingress.deliver(source, key).pending
+    assert ingress.claim(root).kind == "PROCESS_STARTED"
+    reported = "PROCESS_STARTED"
+    child = ingress.append_child(source, key, root, AdapterKind.PROCESS_STARTED,
+                                 "ProcessWatcher", {"process": "B"})
+    assert ingress.claim(child).kind == "PROCESS_STARTED"
+    reported = "PROCESS_STARTED"
+    with pytest.raises(Denied, match="repeat"):
+        ingress.append_child(source, key, root, AdapterKind.PROCESS_STARTED,
+                             "ProcessWatcher", {"process": "B"})
+    reported = "PROCESS_STARTED"
+    assert ingress.claim(ingress.receive(*args)).kind == "PROCESS_STARTED"
