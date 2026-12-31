@@ -313,7 +313,7 @@ def _transfer_host(expected_endpoint, expected_body, *, verify_peer=False):
                 return
             baseline, issued = generation, state.now
             owner = session
-            expires = state.now + 5
+            expires = issued + (2 if verify_peer else 5)
 
             def valid():
                 nonlocal active
@@ -322,8 +322,7 @@ def _transfer_host(expected_endpoint, expected_body, *, verify_peer=False):
                 if type(state.now) is not int or not issued <= state.now < expires:
                     active = None
                     return False
-                return not verify_peer or (state.now < issued + 2 and generation > baseline
-                                           and observed == state.now)
+                return not verify_peer or (generation > baseline and observed == state.now)
 
             def consume():
                 nonlocal active
@@ -871,4 +870,22 @@ def test_invalid_transfer_time_retires_reserved_call(transfer_host, bad_tick):
     state.now = 11
     assert not attempt(_LOCAL, _BODY)
     assert state.reserve(call) is None
+    state.accepted.assert_not_called()
+
+
+def test_expired_peer_window_cannot_revive_at_previous_observation():
+    from gideon.ai._offline_ollama import MOCK_BODY, MOCK_ENDPOINT
+
+    state, approve, _, _ = _transfer_host(MOCK_ENDPOINT, MOCK_BODY, verify_peer=True)
+    instance, call = object(), object()
+    state.now = 10
+    state.observe(instance, _mock_peer_profile())
+    approve(call, True)
+    state.now = 11
+    state.observe(instance, _mock_peer_profile())
+    attempt = state.reserve(call)
+    state.now = 12
+    assert not attempt(MOCK_ENDPOINT, MOCK_BODY)
+    state.now = 11
+    assert not attempt(MOCK_ENDPOINT, MOCK_BODY)
     state.accepted.assert_not_called()
