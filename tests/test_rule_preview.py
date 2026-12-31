@@ -1292,49 +1292,50 @@ def test_windows_share_matrix(tmp_path, windows_pin, capsys, directory_share, fi
 
 
 def test_owner_turnover_fences_inflight_cas():
-    """One broker, two client sessions. Rotation preserves the exact slot."""
+    """One shared port. Even identical bytes cannot transfer an old epoch."""
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event as Signal, Lock
+    from gideon.core.preview_repository import EpochBinding, PreviewEpoch
 
     lock = Lock()
-    owner = object()
+    owner = PreviewEpoch()
     record = (0, encode_preview_set(entries(1)))
     pending, resume = Signal(), Signal()
     writes = []
 
     class Port:
-        def __init__(self, token):
-            self.token = token
-
-        def read(self):
+        def read_for(self, epoch):
             with lock:
-                if self.token is not owner:
+                if epoch is not owner:
                     raise PermissionError("Retired session")
                 return record
 
-        def compare_exchange(self, expected, replacement):
+        def compare_exchange_for(self, epoch, expected, replacement):
             nonlocal record
+            if not resume.is_set():
+                pending.set()
+                assert resume.wait(5)
             with lock:
-                if self.token is not owner or record != expected:
+                if epoch is not owner or record != expected:
                     return False
                 record = replacement
                 writes.append(record[0])
+                if record[0] == 1:
+                    raise OSError("lost acknowledgement")
                 return True
 
-    class DelayedPort(Port):
-        def compare_exchange(self, expected, replacement):
-            pending.set()
-            assert resume.wait(5)
-            return super().compare_exchange(expected, replacement)
-
-    retired = StoredPreviews(DelayedPort(owner))
+    port = Port()
+    with pytest.raises(ValueError):
+        EpochBinding(port, None)
+    retired = StoredPreviews(EpochBinding(port, owner))
+    selection = retired.select()
     with ThreadPoolExecutor(max_workers=1) as pool:
-        stale = pool.submit(retired.replace, encode_preview_set(entries(2)), expected_revision=0)
+        stale = pool.submit(retired.replace_selected, encode_preview_set(entries(2)), selected=selection)
         try:
             assert pending.wait(2)
             with lock:
-                owner = object()
-            current = StoredPreviews(Port(owner))
+                owner = PreviewEpoch()
+            current = StoredPreviews(EpochBinding(port, owner))
             assert current.snapshot() == PreviewSnapshot(0, entries(1))
         finally:
             resume.set()
@@ -1343,9 +1344,24 @@ def test_owner_turnover_fences_inflight_cas():
     assert writes == []
     with pytest.raises(PermissionError):
         retired.snapshot()
-    assert current.replace(encode_preview_set(entries(3)), expected_revision=0) == (
-        PreviewSnapshot(1, entries(3)))
+
+    with pytest.raises(UnconfirmedWrite) as lost:
+        current.replace(encode_preview_set(entries(3)), expected_revision=0)
+    assert current.reconcile_current(lost.value).state is SlotState.EXPECTED
+    with lock:
+        owner = PreviewEpoch()
+    successor = StoredPreviews(EpochBinding(port, owner))
+    assert successor.snapshot() == PreviewSnapshot(1, entries(3))
+    with pytest.raises(PermissionError):
+        current.reconcile_current(lost.value)
+    with pytest.raises(PermissionError):
+        lost.value.reconcile()
+    with pytest.raises(RevisionConflict):
+        successor.reconcile_current(lost.value)
     assert writes == [1]
+    assert successor.replace_selected(encode_preview_set(entries(2)),
+                                      selected=successor.select()).revision == 2
+    assert writes == [1, 2]
 
 
 @pytest.mark.parametrize("enabled", [True, False])

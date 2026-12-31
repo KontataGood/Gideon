@@ -132,6 +132,44 @@ class PreviewStore(Protocol):
         ...
 
 
+class PreviewEpoch:
+    """Identity only. The trusted owner issues a fresh object on each handoff."""
+
+    __slots__ = ()
+
+
+class EpochPort(Protocol):
+    """Each operation must check epoch identity atomically with slot access."""
+
+    def read_for(self, epoch: PreviewEpoch) -> tuple[int, bytes]:
+        """Raise PermissionError on retirement."""
+        ...
+
+    def compare_exchange_for(
+        self, epoch: PreviewEpoch, expected: tuple[int, bytes], replacement: tuple[int, bytes],
+    ) -> bool:
+        """Return False for a retired epoch or stale pair, without writing."""
+        ...
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class EpochBinding:
+    """Opt-in PreviewStore for a shared port. Never fall back to unguarded access."""
+
+    port: EpochPort = field(repr=False)
+    epoch: PreviewEpoch = field(repr=False)
+
+    def __post_init__(self):
+        if type(self.epoch) is not PreviewEpoch:
+            raise ValueError("Invalid preview epoch")
+
+    def read(self) -> tuple[int, bytes]:
+        return self.port.read_for(self.epoch)
+
+    def compare_exchange(self, expected: tuple[int, bytes], replacement: tuple[int, bytes]) -> bool:
+        return self.port.compare_exchange_for(self.epoch, expected, replacement)
+
+
 def _read_record(store: PreviewStore, maximum: int | None) -> tuple[int, bytes]:
     return _checked_record(store.read(), maximum)
 
