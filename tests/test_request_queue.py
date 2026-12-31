@@ -1196,3 +1196,36 @@ def test_timed_out_control_stays_expired(fault):
     clock.return_value = 5
     with pytest.raises(RequestTimedOut):
         control.check()
+
+
+def test_queue_cancel_during_final_clock_sample_prevents_send(build, queues):
+    from unittest.mock import AsyncMock
+    from gideon.ai.async_transport import run_queued_call
+    from gideon.core.request_control import current_request_id
+
+    armed = False
+    cancellations = []
+
+    def clock():
+        nonlocal armed
+        if armed:
+            armed = False
+            cancellations.append(queue.cancel(current_request_id()))
+        return 0
+
+    client = Mock(close=AsyncMock())
+    send = AsyncMock(return_value="late")
+
+    def create(budget):
+        nonlocal armed
+        armed = True
+        return client
+
+    queue = queues(workers=1, clock=clock)
+    host = build(lambda **_: run_queued_call(create, send))[0]
+    ticket = queue.submit(host.agent, "cancel at checkpoint", timeout=5)
+    response, outcome = ticket.result(timeout=3)
+    assert cancellations == [True]
+    assert response is None and outcome.reason == "cancelled"
+    send.assert_not_called()
+    client.close.assert_awaited_once()
