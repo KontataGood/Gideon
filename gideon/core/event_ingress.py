@@ -59,7 +59,7 @@ class EventIngress:
         self._kinds = kinds
         self._window = ChainWindow(clock=clock, capacity=capacity, ttl_ns=ttl_ns)
         self._pending: dict[UUID, tuple[Receipt, Envelope]] = {}
-        self._staged: tuple[Observation, Enum, str] | None = None
+        self._staged: tuple[Observation, str, str] | None = None
         self._accepted: dict[Observation, _Admission] = {}
         self._gate = Lock()
         self._busy = self._closed = self._cleaned = False
@@ -118,14 +118,14 @@ class EventIngress:
     def receive(self, source: Source, kind: Enum, label: str, data: dict) -> Receipt:
         """Call once per original observation. Retain the receipt for retries."""
         with self._operation():
-            return self._open(kind, self._validate(source, kind, label, data))[0]
+            return self._open(*self._validate(source, kind, label, data))[0]
 
     def prepare(self, source: Source, kind: Enum, label: str, data: dict) -> Observation:
         """Stage one immutable input before delivery. A newer input replaces it."""
         with self._operation():
-            name = self._validate(source, kind, label, data)
+            kind_name, name = self._validate(source, kind, label, data)
             key = Observation()
-            self._staged = key, kind, name
+            self._staged = key, kind_name, name
             return key
 
     def deliver(self, source: Source, key: Observation) -> DeliveryStatus:
@@ -144,7 +144,7 @@ class EventIngress:
                     ticket, now = self._open(kind, name)
                     record = _Admission(ticket, now)
                     if self._allow_children:
-                        record.lineage = {ticket.root_id: (kind.name, name, 0)}
+                        record.lineage = {ticket.root_id: (kind, name, 0)}
                     self._accepted[key] = record
                 except Denied:
                     raise
@@ -163,10 +163,14 @@ class EventIngress:
             pending = ticket if ticket.event_id in self._pending else None
             return DeliveryStatus(ticket.event_id, now, pending), record
 
-    def _validate(self, source: Source, kind: Enum, label: str, data: dict) -> str:
+    def _validate(self, source: Source, kind: Enum, label: str, data: dict) -> tuple[str, str]:
         if source is not self._source or type(label) is not str or label != "ProcessWatcher":
             raise Denied("source")
-        if type(kind) is not self._kinds or kind.name not in ("PROCESS_STARTED", "PROCESS_STOPPED"):
+        if type(kind) is not self._kinds:
+            raise Denied("kind")
+        kind_name = kind.name
+        if (type(kind_name) is not str or kind_name not in ("PROCESS_STARTED", "PROCESS_STOPPED")
+                or self._kinds.__members__.get(kind_name) is not kind):
             raise Denied("kind")
         if type(data) is not dict or len(data) != 1:
             raise Denied("shape")
@@ -177,15 +181,15 @@ class EventIngress:
         if (type(name) is not str or len(name) > 255 or not name.isprintable()
                 or not name.strip() or len(name.encode("utf-8")) > 255):
             raise Denied("process")
-        return name
+        return kind_name, name
 
-    def _open(self, kind: Enum, name: str) -> tuple[Receipt, int]:
+    def _open(self, kind_name: str, name: str) -> tuple[Receipt, int]:
         try:
             ticket, now = self._window.open_received(uuid4())
         finally:
             self._prune()
         self._pending[ticket.event_id] = ticket, Envelope(
-            ticket.event_id, ticket.root_id, now, kind.name, name,
+            ticket.event_id, ticket.root_id, now, kind_name, name,
         )
         return ticket, now
 
@@ -195,7 +199,7 @@ class EventIngress:
         with self._operation():
             if not self._allow_children or type(key) is not Observation:
                 raise Denied("inactive")
-            name = self._validate(source, kind, label, data)
+            kind_name, name = self._validate(source, kind, label, data)
             record = self._accepted.get(key)
             if record is None or record.lineage is None:
                 raise Denied("inactive")
@@ -206,7 +210,7 @@ class EventIngress:
                         or parent.event_id not in lineage):
                     raise Denied("cause")
                 depth = lineage[parent.event_id][2] + 1
-                if any((k, n) == (kind.name, name) for k, n, _ in lineage.values()):
+                if any((k, n) == (kind_name, name) for k, n, _ in lineage.values()):
                     raise Denied("repeat")
                 if depth > 2:
                     raise Denied("depth")
@@ -215,9 +219,9 @@ class EventIngress:
                 ticket, now = self._window.append_received(record.ticket, parent, uuid4())
             finally:
                 self._prune()
-            lineage[ticket.event_id] = (kind.name, name, depth)
+            lineage[ticket.event_id] = (kind_name, name, depth)
             self._pending[ticket.event_id] = ticket, Envelope(
-                ticket.event_id, ticket.root_id, now, kind.name, name,
+                ticket.event_id, ticket.root_id, now, kind_name, name,
             )
             return ticket
 
