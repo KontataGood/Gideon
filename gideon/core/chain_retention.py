@@ -58,6 +58,9 @@ class ChainWindow:
             now = self._clock()
         except Exception:
             now = None
+        # The injected clock can retire the window before returning a valid tick.
+        if self._closed:
+            raise Denied("closed")
         if not _tick(now) or now < self._last:
             self.stop()
             raise Denied("clock")

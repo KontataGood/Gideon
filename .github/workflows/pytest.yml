@@ -54,5 +54,6 @@ jobs:
           tests/test_request_queue.py::test_stop_inside_queue_clock_cannot_strand_ticket
           tests/test_request_queue.py::test_clock_outside_queue_lock_allows_stop_and_cancel
           tests/test_request_queue.py::test_bad_queue_clock_cannot_revive_waiter
+          tests/test_chain_retention.py::test_clock_stop_cannot_repopulate_closed_window
         env:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
