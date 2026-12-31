@@ -2031,3 +2031,30 @@ def test_discard_edit_bases_without_touching_the_slot():
     saved = owner.replace_selected(encode_preview_set(entries(2)), selected=fresh)
     assert saved == owner.select().snapshot == PreviewSnapshot(3, entries(2))
     assert slot.compare_exchange.call_count == 2
+
+
+def test_malformed_record_never_becomes_a_snapshot_or_write_base():
+    from unittest.mock import Mock
+
+    raw = encode_preview_set(entries(1))
+    slot = Mock()
+    owner = StoredPreviews(slot)
+    slot.read.return_value = (1, raw)
+    slot.compare_exchange.return_value = None
+    with pytest.raises(UnconfirmedWrite) as lost:
+        owner.replace(raw, expected_revision=1)
+    slot.reset_mock()
+
+    class Trap:
+        def __iter__(self):
+            raise AssertionError("Do not unpack arbitrary port results")
+
+    for record in (Trap(), None, [1, raw], {1: None, raw: None}, (1,), (1, raw, 0),
+                   (True, raw), (1.0, raw), (-1, raw), (1, bytearray(raw))):
+        slot.read.return_value = record
+        for read in (owner.snapshot, owner.select, lost.value.reconcile):
+            with pytest.raises(ValueError):
+                read()
+        with pytest.raises(ValueError):
+            owner.replace(raw, expected_revision=1)
+    slot.compare_exchange.assert_not_called()
