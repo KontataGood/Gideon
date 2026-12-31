@@ -50,5 +50,6 @@ jobs:
           tests/test_request_queue.py::test_factory_task_cancellation_skips_send_and_closes_client
           tests/test_request_queue.py::test_partial_clock_rollback_cannot_restore_queue_budget
           tests/test_request_queue.py::test_timed_out_control_stays_expired
+          tests/test_request_queue.py::test_queue_cancel_during_final_clock_sample_prevents_send
         env:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'

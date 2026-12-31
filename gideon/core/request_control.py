@@ -80,6 +80,10 @@ class RequestControl:
                 raise RequestTimedOut()
         # Do not hold a request lock across the injected clock.
         now = self._clock()
+        # Cancellation can complete while the clock is being sampled, before
+        # a scheduled task.cancel callback gets a chance to run.
+        if self._cancelled.is_set():
+            raise RequestCancelled()
         with self._timing:
             if self._last_tick is None or not isfinite(now) or now < lower:
                 self._last_tick = None
