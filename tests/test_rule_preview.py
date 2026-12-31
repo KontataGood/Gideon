@@ -2119,3 +2119,64 @@ def test_recovery_requires_two_valid_adjacent_records_before_read():
     assert recovery.reconcile().state is SlotState.PREVIOUS
     slot.read.assert_called_once_with()
     slot.compare_exchange.assert_not_called()
+
+
+def test_current_recovery_requires_exact_owner_and_issued_pair():
+    from copy import copy
+    from unittest.mock import Mock
+
+    old = (2, encode_preview_set(entries(1)))
+    new = (3, encode_preview_set(entries(2)))
+    slot = Mock()
+    slot.read.return_value = old
+    slot.compare_exchange.return_value = None
+    owner = StoredPreviews(slot)
+    with pytest.raises(UnconfirmedWrite) as lost:
+        owner.replace_selected(new[1], selected=owner.select())
+    slot.read.return_value = new
+    error = lost.value
+    for foreign in (StoredPreviews(slot), copy(owner)):
+        with pytest.raises(RevisionConflict):
+            foreign.reconcile_current(error)
+    with pytest.raises(RevisionConflict):
+        owner.reconcile_current(UnconfirmedWrite(slot, old, new))
+    assert slot.read.call_count == 1
+    assert owner.reconcile_current(error).state is SlotState.EXPECTED
+    error._expected = (3, old[1])
+    with pytest.raises(RevisionConflict):
+        owner.reconcile_current(error)
+    assert slot.read.call_count == 2
+    slot.compare_exchange.assert_called_once_with(old, new)
+
+
+@pytest.mark.parametrize("cut", ["write", "read", "superseded"])
+def test_late_recovery_never_revives_retired_generation(cut):
+    from unittest.mock import Mock
+
+    raw = encode_preview_set(entries(1))
+    slot = Mock()
+    slot.read.return_value = (0, raw)
+    owner = StoredPreviews(slot)
+
+    def lose_ack(previous, expected):
+        if cut == "write":
+            owner.invalidate_selections()
+        raise OSError
+
+    slot.compare_exchange.side_effect = lose_ack
+    with pytest.raises(UnconfirmedWrite) as lost:
+        owner.replace(raw, expected_revision=0)
+    if cut == "read":
+        def retire():
+            owner.invalidate_selections()
+            return (0, raw)
+        slot.read.side_effect = retire
+    elif cut == "superseded":
+        with pytest.raises(UnconfirmedWrite) as newer:
+            owner.replace(raw, expected_revision=0)
+        assert owner.reconcile_current(newer.value).state is SlotState.PREVIOUS
+    reads = slot.read.call_count
+    with pytest.raises(RevisionConflict):
+        owner.reconcile_current(lost.value)
+    assert slot.read.call_count == reads + (cut == "read")
+    assert slot.compare_exchange.call_count == (2 if cut == "superseded" else 1)
