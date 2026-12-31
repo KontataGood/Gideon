@@ -860,3 +860,38 @@ def test_ingress_freezes_verified_kind_across_staging_and_child_clock():
                              "ProcessWatcher", {"process": "B"})
     reported = "PROCESS_STARTED"
     assert ingress.claim(ingress.receive(*args)).kind == "PROCESS_STARTED"
+
+
+@pytest.mark.parametrize("cut", ["claim", "handoff"])
+def test_interrupted_clock_retires_bridge_receipts_without_swallowing_cancel(host, cut):
+    from asyncio import CancelledError
+    from gideon.core.event_bus import EventBus
+    from gideon.core.ingress_bridge import IngressBridge
+
+    ingress, source, clock = host
+    seen = []
+    bus = EventBus()
+    bus.subscribe_all(seen.append)
+    bridge = IngressBridge(ingress, bus)
+    key = prepare(host)
+    ticket = ingress.deliver(source, key).pending
+    other = prepare(host)
+    ingress.deliver(source, other)
+    interruption = CancelledError()
+    # Read the accepted record, then claim, then recheck before publication.
+    clock.side_effect = [100] * (1 if cut == "claim" else 2) + [interruption]
+    try:
+        with pytest.raises(CancelledError) as caught:
+            bridge.forward(source, key)
+        assert caught.value is interruption
+        clock.side_effect = None
+        with pytest.raises(Denied, match="closed"):
+            ingress.claim(ticket)
+        for observation in (key, other):
+            with pytest.raises(Denied, match="closed"):
+                bridge.receipt(source, observation)
+            with pytest.raises(Denied, match="closed"):
+                bridge.forward(source, observation)
+        assert not seen
+    finally:
+        assert bridge.stop()

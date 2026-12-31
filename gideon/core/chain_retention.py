@@ -58,6 +58,10 @@ class ChainWindow:
             now = self._clock()
         except Exception:
             now = None
+        except BaseException:
+            # Preserve cancellation or interruption, but retire unverified receipts.
+            self.stop()
+            raise
         # The injected clock can retire the window before returning a valid tick.
         if self._closed:
             raise Denied("closed")
