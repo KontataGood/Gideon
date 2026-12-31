@@ -306,19 +306,23 @@ def _transfer_host(expected_endpoint, expected_body, *, verify_peer=False):
         nonlocal active, approved_call
         with lock:
             active = None
-            if session is None or confirmed is not True:
+            if (session is None or confirmed is not True or type(call) is not object
+                    or type(state.now) is not int or state.now < 0):
                 return
-            if verify_peer and (peer is None or observed != state.now or type(state.now) is not int):
+            if verify_peer and (peer is None or observed != state.now):
                 return
             baseline, issued = generation, state.now
             owner = session
-            expires = state.now + 5
+            expires = issued + (2 if verify_peer else 5)
 
             def valid():
-                if verify_peer and (type(state.now) is not int or not issued <= state.now < issued + 2
-                                    or generation <= baseline or observed != state.now):
+                nonlocal active
+                if session is not owner or active is not permit:
                     return False
-                return session is owner and active is permit and state.now < expires
+                if type(state.now) is not int or not issued <= state.now < expires:
+                    active = None
+                    return False
+                return not verify_peer or (generation > baseline and observed == state.now)
 
             def consume():
                 nonlocal active
@@ -843,3 +847,45 @@ def test_probe_peer_at_dispatch(case):
     assert probe.consume() is (case == "ok")
     assert not probe.consume()
     assert state.accepted.call_count == int(case == "ok")
+
+
+@pytest.mark.parametrize("call", [None, True, 1, "fixture"])
+def test_transfer_requires_opaque_host_call_identity(transfer_host, call):
+    state, approve, _, attempt = transfer_host
+    approve(call, True)
+    assert state.reserve(call) is None
+    assert not attempt(call, _LOCAL, _BODY)
+    state.accepted.assert_not_called()
+
+
+@pytest.mark.parametrize("bad_tick", [False, 9, 15, float("-inf")])
+def test_invalid_transfer_time_retires_reserved_call(transfer_host, bad_tick):
+    state, approve, _, _ = transfer_host
+    call = object()
+    state.now = 10
+    approve(call, True)
+    attempt = state.reserve(call)
+    state.now = bad_tick
+    assert not attempt(_LOCAL, _BODY)
+    state.now = 11
+    assert not attempt(_LOCAL, _BODY)
+    assert state.reserve(call) is None
+    state.accepted.assert_not_called()
+
+
+def test_expired_peer_window_cannot_revive_at_previous_observation():
+    from gideon.ai._offline_ollama import MOCK_BODY, MOCK_ENDPOINT
+
+    state, approve, _, _ = _transfer_host(MOCK_ENDPOINT, MOCK_BODY, verify_peer=True)
+    instance, call = object(), object()
+    state.now = 10
+    state.observe(instance, _mock_peer_profile())
+    approve(call, True)
+    state.now = 11
+    state.observe(instance, _mock_peer_profile())
+    attempt = state.reserve(call)
+    state.now = 12
+    assert not attempt(MOCK_ENDPOINT, MOCK_BODY)
+    state.now = 11
+    assert not attempt(MOCK_ENDPOINT, MOCK_BODY)
+    state.accepted.assert_not_called()
