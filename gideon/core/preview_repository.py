@@ -184,6 +184,11 @@ class StoredPreviews:
         _validate_revision(revision)
         return PreviewSnapshot(revision, decode_preview_set(raw))
 
+    def invalidate_selections(self) -> None:
+        """Retire this instance's edit bases without cancelling an admitted CAS."""
+        with self._gate:
+            self._session = object()
+
     def select(self) -> StoredSelection:
         with self._gate:
             if self._writing:
