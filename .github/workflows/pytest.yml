@@ -52,5 +52,6 @@ jobs:
           tests/test_request_queue.py::test_timed_out_control_stays_expired
           tests/test_request_queue.py::test_queue_cancel_during_final_clock_sample_prevents_send
           tests/test_request_queue.py::test_stop_inside_queue_clock_cannot_strand_ticket
+          tests/test_request_queue.py::test_clock_outside_queue_lock_allows_stop_and_cancel
         env:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
