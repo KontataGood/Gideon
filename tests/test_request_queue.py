@@ -1229,3 +1229,34 @@ def test_queue_cancel_during_final_clock_sample_prevents_send(build, queues):
     assert response is None and outcome.reason == "cancelled"
     send.assert_not_called()
     client.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("during_sweep", [False, True])
+def test_stop_inside_queue_clock_cannot_strand_ticket(build, queues, during_sweep):
+    armed = False
+    entered, release = Event(), Event()
+
+    def clock():
+        nonlocal armed
+        if armed:
+            armed = False
+            queue.stop(timeout=0)
+        return 0
+
+    queue = queues(workers=1, capacity=2, clock=clock)
+    send = Mock(return_value="unexpected")
+    rejected = build(send)[0]
+    try:
+        if during_sweep:
+            queue.submit(build(blocked(entered, release))[0].agent, "hold", timeout=10)
+            assert entered.wait(2)
+            waiting = queue.submit(build(send)[0].agent, "waiting", timeout=10)
+        armed = True
+        with pytest.raises(Rejected, match="closed"):
+            queue.submit(rejected.agent, "late", timeout=10)
+        if during_sweep:
+            assert waiting.result()[1].reason == "cancelled"
+    finally:
+        release.set()
+    assert queue.stop(timeout=3)
+    send.assert_not_called()
