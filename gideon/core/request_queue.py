@@ -10,7 +10,7 @@ from time import monotonic
 from gideon.ai.isolation import cleanup_pending, confirm_exit
 from gideon.core.agent import Agent
 from gideon.core.outcome import Outcome
-from gideon.core.request_control import RequestControl, RequestTimedOut, current_request_id
+from gideon.core.request_control import RequestCancelled, RequestControl, RequestTimedOut, current_request_id
 
 
 _queue_id = ContextVar("gideon_queue_id", default=None)
@@ -110,9 +110,20 @@ class RequestQueue:
             for key, pending in tuple(self._waiting.items()):
                 try:
                     pending.control.check()
-                except RequestTimedOut:
+                except (RequestCancelled, RequestTimedOut):
+                    if key not in self._waiting:
+                        continue  # Reentrant cancel already completed this ticket.
                     del self._waiting[key]
                     pending.ticket._finish((None, Outcome("failed", "deadline", 0, 0)))
+            if self._closed:
+                raise Rejected("closed")
+            limits = (timeout, agent.request_timeout)
+            budget = min((v for v in limits if v is not None), default=None)
+            job = _Job(agent, text, RequestControl(timeout=budget, clock=self._clock))
+            # An injected admission clock can re-enter stop or submit. Observe
+            # the final state before checking capacity and starting workers.
+            if self._closed:
+                raise Rejected("closed")
             jobs = (*self._running.values(), *self._waiting.values())
             if any(j.agent.conversation_key == agent.conversation_key for j in jobs):
                 raise Rejected("busy")
@@ -128,9 +139,6 @@ class RequestQueue:
                     self._closed = True
                     self._condition.notify_all()
                     raise
-            limits = (timeout, agent.request_timeout)
-            budget = min((v for v in limits if v is not None), default=None)
-            job = _Job(agent, text, RequestControl(timeout=budget, clock=self._clock))
             self._waiting[job.ticket.request_id] = job
             self._condition.notify()
             return job.ticket
