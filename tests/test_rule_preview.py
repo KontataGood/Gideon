@@ -1986,3 +1986,48 @@ def test_port_exception_preserves_reconciliation_without_replay(committed):
     with pytest.raises(RevisionConflict):
         owner.replace_selected(candidate, selected=selection)
     slot.compare_exchange.assert_called_once_with(old, (2, candidate))
+
+
+def test_discard_edit_bases_without_touching_the_slot():
+    from unittest.mock import Mock
+
+    slot = Mock()
+    original = (2, encode_preview_set(entries(1)))
+    slot.read.return_value = original
+    owner = StoredPreviews(slot)
+    independent = StoredPreviews(slot)
+    other = independent.select()
+    a, b = owner.select(), owner.select()
+    slot.reset_mock()
+    owner.invalidate_selections()
+    owner.invalidate_selections()
+    for stale in (a, b):
+        with pytest.raises(RevisionConflict):
+            owner.replace_selected(original[1], selected=stale)
+    assert slot.mock_calls == []
+    assert a.snapshot == PreviewSnapshot(2, entries(1))
+
+    def invalidate_during_read():
+        owner.invalidate_selections()
+        return original
+
+    slot.read.side_effect = invalidate_during_read
+    with pytest.raises(RevisionConflict):
+        owner.select()
+    slot.read.side_effect = None
+    fresh = owner.select()
+    assert fresh.snapshot == other.snapshot
+    slot.compare_exchange.return_value = False
+    with pytest.raises(RevisionConflict):
+        independent.replace_selected(original[1], selected=other)
+    slot.compare_exchange.assert_called_once_with(original, (3, original[1]))
+
+    def invalidate_after_admission(expected, proposed):
+        owner.invalidate_selections()
+        slot.read.return_value = proposed
+        return True
+
+    slot.compare_exchange.side_effect = invalidate_after_admission
+    saved = owner.replace_selected(encode_preview_set(entries(2)), selected=fresh)
+    assert saved == owner.select().snapshot == PreviewSnapshot(3, entries(2))
+    assert slot.compare_exchange.call_count == 2
