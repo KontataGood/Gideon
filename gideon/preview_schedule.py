@@ -2,12 +2,12 @@
 
 import sys
 
-from gideon.core.interval_preview import SessionPreview
+from gideon.core.interval_preview import IntervalPreview, SessionPreview, preview_intervals
 
 
 _MINUTE = 60_000_000_000
 _BANNER = "Gideon | Только предпросмотр расписания. Действия не выполняются."
-_USAGE = "python -B -S -m gideon.preview_schedule [--help]"
+_USAGE = "python -B -S -m gideon.preview_schedule [--compare | --help]"
 
 
 def _timeline() -> str:
@@ -31,16 +31,40 @@ def _timeline() -> str:
     return "\n".join(lines)
 
 
+def _compare() -> str:
+    periods = (5, 10)
+    cursors = tuple(
+        (slot, IntervalPreview(first_ns=period * _MINUTE, period_ns=period * _MINUTE))
+        for slot, period in enumerate(periods)
+    )
+    skipped = [0, 0]
+    lines = [_BANNER, "Общий старт на минуте 0. Время указано в минутах.",
+             "Отсчёт | Каждые 5 мин | Каждые 10 мин"]
+    for minute in (5, 12, 23, 23, 30):
+        batch = preview_intervals(cursors, minute * _MINUTE, budget=len(periods))
+        cursors = batch.cursors
+        cells = ["—", "—"]
+        for slot, sample in batch.issued:
+            cells[slot] = str(sample.latest_ns // _MINUTE)
+            skipped[slot] += sample.skipped
+        lines.append(f"{minute:6} | {cells[0]:>12} | {cells[1]:>13}")
+    lines.append("Число — последняя отметка, прочерк — новой отметки нет.")
+    lines.append(f"Пропущено за 30 минут: интервал 5 мин — {skipped[0]}, "
+                 f"интервал 10 мин — {skipped[1]}.")
+    return "\n".join(lines)
+
+
 def main() -> int:
     args = sys.argv[1:]
     if args == ["--help"]:
-        print(_BANNER, _USAGE, "Встроенный пример без таймера и сохранения.", sep="\n")
+        print(_BANNER, _USAGE, "Встроенный пример без таймера и сохранения.",
+              "--compare сравнивает интервалы 5 и 10 минут.", sep="\n")
         return 0
-    if args:
+    if args and args != ["--compare"]:
         print(_BANNER, "Недопустимые параметры.", _USAGE, sep="\n", file=sys.stderr)
         return 2
     try:
-        report = _timeline()
+        report = _compare() if args else _timeline()
     except (ValueError, RuntimeError):
         print(_BANNER, "Не удалось проверить расписание.", sep="\n", file=sys.stderr)
         return 1
