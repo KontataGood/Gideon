@@ -1306,3 +1306,42 @@ def test_clock_outside_queue_lock_allows_stop_and_cancel(build, queues, sweep):
     send.assert_not_called()
     if sweep:
         assert pending.result()[1].reason == "cancelled"
+
+
+@pytest.mark.parametrize("fault", [False, RuntimeError("synthetic clock failure")])
+def test_bad_queue_clock_cannot_revive_waiter(build, queues, fault):
+    from threading import get_ident
+    from gideon.core.request_control import RequestTimedOut
+
+    submitter = get_ident()
+    injected = []
+
+    def clock():
+        if get_ident() == submitter and injected:
+            value = injected.pop()
+            if isinstance(value, Exception):
+                raise value
+            return value
+        return 0
+
+    queue = queues(workers=1, capacity=1, clock=clock)
+    never = Mock(return_value="unexpected")
+    host = build(never)[0]
+    injected.append(fault)
+    with pytest.raises(RequestTimedOut):
+        queue.submit(host.agent, "invalid admission", timeout=5)
+
+    entered, release = Event(), Event()
+    try:
+        queue.submit(build(blocked(entered, release))[0].agent, "running", timeout=5)
+        assert entered.wait(2)
+        waiting = queue.submit(host.agent, "untrusted deadline", timeout=5)
+        injected.append(fault)
+        fresh = queue.submit(build(lambda **_: "fresh")[0].agent, "fresh", timeout=5)
+        assert waiting.result()[1].reason == "deadline"
+        assert not queue.cancel(waiting.request_id)
+    finally:
+        release.set()
+    assert fresh.result(timeout=2)[0] == "fresh"
+    assert waiting.result()[1].reason == "deadline"
+    never.assert_not_called()
