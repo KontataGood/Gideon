@@ -56,10 +56,10 @@ def main() -> int:
             print(message, file=sys.stderr)
         return code
 
-    if (len(args) != len(set(args)) or not set(args) <= {"--json", "--single"}
-            or sys.stdin is None or sys.stdin.isatty()):
-        return fail(2, "Нужен JSON Gideon v1 через stdin. Допустим только флаг --single.")
     try:
+        if (len(args) != len(set(args)) or not set(args) <= {"--json", "--single"}
+                or sys.stdin is None or sys.stdin.isatty()):
+            return fail(2, "Нужен JSON Gideon v1 через stdin. Флаги: --single и --json.")
         # A pipe may never reach EOF. Only the fixed reader inherits stdin.
         limit = 4096 if single else 8192
         reader = subprocess.run(

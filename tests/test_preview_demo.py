@@ -407,3 +407,27 @@ def test_preview_stdin_stalled_pipe_has_no_partial_result(args):
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=5)
+
+
+@pytest.mark.parametrize("mode", ["closed", "failed"])
+def test_preview_stdin_unavailable_stream_is_redacted(mode):
+    import json
+
+    script = """
+import runpy, sys
+class BadPipe:
+    def isatty(self):
+        raise OSError("private-marker")
+if sys.argv.pop(1) == "closed":
+    sys.stdin.close()
+else:
+    sys.stdin = BadPipe()
+runpy.run_module("gideon.preview_stdin", run_name="__main__")
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-S", "-c", script, mode, "--json"],
+        cwd=Path(__file__).resolve().parents[1], stdin=subprocess.DEVNULL,
+        capture_output=True, timeout=10,
+    )
+    assert result.returncode == 2 and not result.stderr
+    assert json.loads(result.stdout) == {"version": 1, "status": "rejected"}
