@@ -1133,3 +1133,27 @@ def test_composed_ollama_sdk_shutdown(monkeypatch, offline_ollama):
     assert attempts == [("POST", "/api/chat", "qwen3:4b")]
     assert len(closed) == 1 and completed == ["late", "closed"]
     assert not platform.mock_calls
+
+
+def test_factory_task_cancellation_skips_send_and_closes_client(build, queues):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from gideon.ai.async_transport import run_queued_call
+
+    client = Mock(close=AsyncMock())
+    send = AsyncMock(return_value="late")
+
+    def cancel_on_create(budget):
+        asyncio.current_task().cancel()
+        return client
+
+    factory = Mock(side_effect=cancel_on_create)
+    host = build(lambda **_: run_queued_call(factory, send))[0]
+    queue = queues(workers=1)
+    ticket = queue.submit(host.agent, "cancel at construction", timeout=5)
+    response, outcome = ticket.result(timeout=3)
+    assert response is None and outcome.reason == "cancelled"
+    factory.assert_called_once()
+    send.assert_not_called()
+    client.close.assert_awaited_once()
+    assert queue.submit(build(lambda **_: "ready")[0].agent, "next").result(timeout=3)[0] == "ready"
