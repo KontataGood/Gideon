@@ -130,3 +130,28 @@ def build_preview_wheel(root: Path) -> bytes:
         rows.append(f"{name},sha256={digest},{len(data)}\n")
     files[record] = ("".join(rows) + record + ",,\n").encode("ascii")
     return _archive(files)
+
+
+def build_private_bundle(root: Path) -> bytes:
+    """Return only the pinned wheel, isolated runner, instructions and checksums."""
+    files = {
+        WHEEL_NAME: build_preview_wheel(root),
+        "run_preview.py": (root / "tests/run_preview.py").read_text(encoding="utf-8").encode(),
+        "README.txt": """Gideon · частный предпросмотр для CPython 3.12 с venv и ensurepip.
+Это демонстрация на вымышленных данных. Не устанавливайте wheel вручную:
+он использует то же имя gideon, что и основное приложение.
+
+Сверьте SHA-256 архива с полученным отдельно значением. Распакуйте в новую
+пустую папку. Откройте там терминал без активного venv или Conda.
+Windows: py -3.12 -I -S -B run_preview.py
+Linux: python3.12 -I -S -B run_preview.py
+
+Сценарий проверяет wheel, создаёт отдельное временное окружение и локально
+устанавливает пример. Он показывает правило до и после правки, отмену,
+виртуальное расписание и сравнение интервалов. Дождитесь сообщения об
+удалении окружения. При аварийном прерывании возможен остаток временных
+файлов. Не используйте существующее окружение и не запускайте от администратора.
+""".encode(),
+    }
+    files["SHA256SUMS.txt"] = _digest(files).encode()
+    return _archive(files)
