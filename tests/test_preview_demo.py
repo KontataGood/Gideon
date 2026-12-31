@@ -76,15 +76,7 @@ def test_portable_demo_from_clean_directory(tmp_path, v2):
         assert sha256(before[name]).hexdigest() == digest
 
     env = {"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}
-    initial = ("demo", [], "Итоговая ревизия: 0. Совпадения: нет.")
-    cases = [initial, ("demo", ["--apply"], "Итоговая ревизия: 1. Совпадения: demo-start."), initial]
-    if v2:
-        cases.extend([
-            ("schedule", [], "46 мин | отметка 46"),
-            ("schedule", ["--compare"], "интервал 5 мин — 2, интервал 10 мин — 0"),
-            ("undo", [], "После отмены · ревизия 2 · совпадения: нет"),
-        ])
-    for mode, args, summary in cases:
+    for mode, args, summary in _demo_cases(v2):
         result = subprocess.run(
             [sys.executable, "-B", "-S", "-m", f"gideon.preview_{mode}", *args],
             cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True,
@@ -176,3 +168,64 @@ def test_demo_undo_conflict_keeps_intervening_edit(monkeypatch, capsys):
     assert not out and "Черновик изменился" in err and "private-marker" not in err
     repo, = observed
     assert repo.snapshot().revision == 2 and repo.snapshot().entries[0].preview == winner
+
+
+def _demo_cases(v2):
+    initial = ("demo", [], "Итоговая ревизия: 0. Совпадения: нет.")
+    cases = [initial, ("demo", ["--apply"], "Итоговая ревизия: 1. Совпадения: demo-start."), initial]
+    if v2:
+        cases.extend([
+            ("schedule", [], "46 мин | отметка 46"),
+            ("schedule", ["--compare"], "интервал 5 мин — 2, интервал 10 мин — 0"),
+            ("undo", [], "После отмены · ревизия 2 · совпадения: нет"),
+        ])
+    return cases
+
+
+def test_private_preview_install(tmp_path):
+    import os
+    from hashlib import sha256
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    from tests._demo_bundle import V2_SOURCES, WHEEL_NAME, WHEEL_STEM, build_preview_wheel
+
+    root = Path(__file__).resolve().parents[1]
+    wheel = tmp_path / WHEEL_NAME
+    data = build_preview_wheel(root)
+    assert build_preview_wheel(root) == data
+    wheel.write_bytes(data)
+    print("Preview wheel SHA256", sha256(data).hexdigest())
+    with ZipFile(BytesIO(data)) as archive:
+        names = {WHEEL_STEM + ".dist-info/" + n for n in ("METADATA", "WHEEL", "RECORD")}
+        assert sorted(archive.namelist()) == sorted(names.union(V2_SOURCES))
+        sources = {n: archive.read(n) for n in V2_SOURCES}
+
+    env = {"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}
+    env.update(PIP_CONFIG_FILE=os.devnull, PIP_NO_INDEX="1", PIP_DISABLE_PIP_VERSION_CHECK="1",
+               PIP_NO_CACHE_DIR="1", TMPDIR=str(tmp_path), TEMP=str(tmp_path), TMP=str(tmp_path))
+    home = tmp_path / "clean"
+    python = home / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+    def run(*args, exe=python):
+        return subprocess.run(
+            [str(exe), "-I", "-B", *args], cwd=tmp_path, env=env, check=True,
+            stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=60,
+        )
+
+    run("-m", "venv", str(home), exe=sys.executable)
+    absent = "import importlib.util as u; assert u.find_spec('gideon') is None"
+    run("-c", absent)
+    site = Path(run("-c", "import sysconfig; print(sysconfig.get_path('purelib'))").stdout.strip())
+    assert site.resolve().is_relative_to(home.resolve())
+    run("-m", "pip", "install", "--no-index", "--no-deps", "--no-compile", str(wheel))
+    for name, expected in sources.items():
+        assert (site / name).read_bytes() == expected
+    for mode, args, summary in _demo_cases(True):
+        result = run("-m", f"gideon.preview_{mode}", *args)
+        assert not result.stderr and "Только предпросмотр" in result.stdout
+        assert summary in result.stdout
+    run("-m", "pip", "uninstall", "-y", "gideon-preview-demo")
+    run("-c", absent)
+    assert not (site / (WHEEL_STEM + ".dist-info")).exists()
+    assert wheel.read_bytes() == data
