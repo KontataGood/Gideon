@@ -47,6 +47,12 @@ def _options(kwargs, respond):
     return kwargs
 
 
+def _complete(response):
+    """Only the fixed, normally finished offline reply qualifies."""
+    return (response.done is True and response.done_reason == "stop"
+            and response.message.role == "assistant" and response.message.content == "offline")
+
+
 def exercise(failure, *, hold=False, gated=False):
     if not sys.flags.isolated or not sys.flags.no_site or type(failure) is not bool:
         raise RuntimeError("Invalid fixture context")
@@ -78,7 +84,10 @@ def exercise(failure, *, hold=False, gated=False):
             raise TimeoutError("Fixture backstop")
         if failure:
             return httpx.Response(503, json={"error": "fixture unavailable"})
-        return httpx.Response(200, json={"message": {"role": "assistant", "content": "offline"}})
+        return httpx.Response(200, json={
+            "done": True, "done_reason": "stop",
+            "message": {"role": "assistant", "content": "offline"},
+        })
 
     # Ollama also constructs a module-level client during import.
     def authorize(request):
@@ -118,7 +127,7 @@ def exercise(failure, *, hold=False, gated=False):
             except ollama.ResponseError as error:
                 valid = failure and error.status_code == 503
             else:
-                valid = not failure and response.message.content == "offline"
+                valid = not failure and _complete(response)
     finally:
         for session in clients:
             if not session.is_closed:
