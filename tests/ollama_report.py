@@ -1,4 +1,5 @@
 """Offline diagnostic only. Never grants permission or contacts a service."""
+from contextlib import contextmanager
 import json
 import struct
 import sys
@@ -59,13 +60,70 @@ def _binding(read):
     return "loopback_observed" if first[0][1] else "unknown"
 
 
+@contextmanager
+def _owner(pid):
+    """Hold a non-inheritable query/synchronize handle for the observed owner."""
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    kernel = c.WinDLL("kernel32.dll", winmode=0x800)
+    kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+    kernel.OpenProcess.restype = w.HANDLE
+    kernel.GetProcessTimes.argtypes = [w.HANDLE] + [c.POINTER(w.FILETIME)] * 4
+    kernel.GetProcessTimes.restype = w.BOOL
+    kernel.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
+    kernel.WaitForSingleObject.restype = w.DWORD
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    kernel.CloseHandle.restype = w.BOOL
+    handle = kernel.OpenProcess(0x1000 | 0x100000, False, pid)
+    if not handle:
+        raise OSError
+
+    def stamp():
+        times = [w.FILETIME() for _ in range(4)]
+        if not kernel.GetProcessTimes(handle, *(c.byref(t) for t in times)):
+            raise OSError
+        value = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+        # WAIT_TIMEOUT at zero means the held process is still unsignalled.
+        if not value or kernel.WaitForSingleObject(handle, 0) != 258:
+            raise OSError
+        return value
+
+    try:
+        yield stamp
+    finally:
+        if not kernel.CloseHandle(handle):
+            raise OSError
+
+
+def _observe_owner(read, acquire):
+    try:
+        first = read()
+        if len(first) != 1 or first[0][0] is not True or not first[0][1]:
+            return "not_selected"
+        pid = first[0][1]
+        with acquire(pid) as held:
+            created = held()
+            if read() != first:
+                return "changed"
+            with acquire(pid) as current:
+                if current() != created or read() != first:
+                    return "changed"
+                if held() != created:
+                    return "changed"
+        return "consistent_samples"
+    except (AttributeError, ImportError, OSError, ValueError, struct.error):
+        return "unknown"
+
+
 def main(args):
     report = dict(schema=1, expected_version=VERSION, expected_model="qwen3:4b",
                   expected_digest=DIGEST, expected_endpoint="127.0.0.1:11435",
                   reported_version="unknown", reported_digest="unknown",
                   reported_offline="unknown", identity="unverified",
                   isolation="unverified", admitted=False)
-    if args:
+    owner = args == ["--owner"]
+    if args and not owner:
         if (len(args) != 4 or args[0] != "--reported"
                 or args[3] not in ("yes", "no", "unknown")):
             print('{"schema":1,"error":"invalid_arguments","admitted":false}')
@@ -74,6 +132,9 @@ def main(args):
                       reported_digest="match" if args[2] == DIGEST else "mismatch",
                       reported_offline=args[3])
     report["listener"] = _binding(_listeners) if sys.platform == "win32" else "unsupported"
+    if owner:
+        report["owner"] = (_observe_owner(_listeners, _owner)
+                           if report["listener"] == "loopback_observed" else "not_selected")
     print(json.dumps(report, separators=(",", ":")))
     return 0
 

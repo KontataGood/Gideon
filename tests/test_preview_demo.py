@@ -541,3 +541,57 @@ def test_operator_report_command(tmp_path):
     assert mismatch["reported_offline"] == "no"
     assert report("private-marker", code=2)["error"] == "invalid_arguments"
     assert list(tmp_path.iterdir()) == [script]
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("same", "consistent_samples"), ("reused", "changed"), ("changed", "changed"),
+    ("denied", "unknown"), ("exit", "unknown"), ("ambiguous", "not_selected"),
+])
+def test_operator_owner_races(case, expected, monkeypatch, capsys):
+    from contextlib import contextmanager
+    import json
+    from tests import ollama_report as probe
+
+    opened, closed = [], []
+    samples = iter([[(True, 48123)]] * 3 + [[(True, 48124 if case == "changed" else 48123)]] * 2)
+
+    @contextmanager
+    def acquire(pid):
+        assert pid == 48123
+        if case == "denied" and opened:
+            raise PermissionError("private-marker")
+        index = len(opened)
+        opened.append(index)
+
+        def stamp():
+            if case == "exit" and index == 0 and len(opened) == 2:
+                raise OSError("private-marker")
+            return 987654321 + int(case == "reused" and index == 1)
+
+        try:
+            yield stamp
+        finally:
+            closed.append(index)
+
+    def read():
+        return [(False, 48123)] if case == "ambiguous" else next(samples)
+
+    monkeypatch.setattr(probe, "sys", type("Platform", (), {"platform": "win32"}))
+    monkeypatch.setattr(probe, "_listeners", read)
+    monkeypatch.setattr(probe, "_owner", acquire)
+    assert probe.main(["--owner"]) == 0
+    out, err = capsys.readouterr()
+    report = json.loads(out)
+    assert report["owner"] == expected and report["admitted"] is False
+    assert report["identity"] == report["isolation"] == "unverified"
+    assert not err and all(token not in out for token in ("48123", "987654321", "private-marker"))
+    assert len(opened) == (0 if case == "ambiguous" else 1 if case in ("denied", "changed") else 2)
+    assert closed == opened[::-1]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows process handles")
+def test_operator_native_handles_only_for_self():
+    import os
+    from tests.ollama_report import _observe_owner, _owner
+
+    assert _observe_owner(lambda: [(True, os.getpid())], _owner) == "consistent_samples"
