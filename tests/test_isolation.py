@@ -1522,3 +1522,30 @@ def test_offline_pilot_guarded_dispatch(tracked, case):
         # Exit 3 requires a denial with zero HTTPX mock attempts.
         assert child.poll() == 3 and result.status == "invalid"
         assert attempt.execution is isolation.Execution.UNKNOWN
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Owned loopback fixture")
+def test_accepted_connection_owner_before_payload():
+    from tests._connection_probe import consistent, owned_pair, owner_check
+
+    with owned_pair() as (conn, pair):
+        with owner_check(conn) as check:
+            assert consistent(conn, pair, check)
+            assert not consistent(conn, pair[::-1], check)
+            assert consistent(conn, pair, check)
+    assert not consistent(conn, pair, lambda _: True)
+
+
+@pytest.mark.parametrize("case", ["owner_changed", "unavailable", "peer_changed", "eof", "payload"])
+def test_accepted_connection_rejects_drift(case):
+    from tests._connection_probe import consistent
+
+    pair = (("127.0.0.1", 33001), ("127.0.0.1", 33002))
+    conn = Mock()
+    conn.getsockname.return_value = pair[0]
+    conn.getpeername.side_effect = [pair[1], ("127.0.0.1", 33003) if case == "peer_changed" else pair[1]]
+    conn.recv.side_effect = [BlockingIOError(), {"eof": b"", "payload": b"x"}.get(case, BlockingIOError())]
+    check = Mock(side_effect=[True, {"owner_changed": False, "unavailable": OSError()}.get(case, True)])
+    assert not consistent(conn, pair, check)
+    conn.send.assert_not_called()
+    conn.sendall.assert_not_called()
