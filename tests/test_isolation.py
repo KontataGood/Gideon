@@ -1469,3 +1469,56 @@ def test_offline_redirect_never_reposts():
     assert response.status_code == 307
     respond.assert_called_once()
     _check(respond.call_args.args[0])
+
+
+@pytest.mark.parametrize("done, reason, content", [
+    (True, "length", "offline"), (False, "stop", "offline"),
+    (True, None, "offline"), (True, "stop", "offline "),
+])
+def test_offline_pilot_incomplete_reply(done, reason, content):
+    from types import SimpleNamespace
+    from gideon.ai._offline_ollama import _complete
+
+    message = SimpleNamespace(role="assistant", content=content)
+    assert not _complete(SimpleNamespace(done=done, done_reason=reason, message=message))
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
+@pytest.mark.parametrize("case", ["same", "replaced", "offline_unknown", "expired"])
+def test_offline_pilot_guarded_dispatch(tracked, case):
+    from gideon.ai._offline_ollama import MOCK_BODY, MOCK_ENDPOINT
+    from gideon.ai.offline_admission import ProbeAdmission
+    from tests.test_transport_shutdown import _mock_peer_profile, _transfer_host
+
+    state, approve, _, _ = _transfer_host(MOCK_ENDPOINT, MOCK_BODY, verify_peer=True)
+    peer, call = object(), object()
+    state.now = 10
+    state.observe(peer, _mock_peer_profile())
+    approve(call, True)
+    probe = ProbeAdmission(state.bind(call), MOCK_ENDPOINT, "fixture", "a" * 64, MOCK_BODY)
+
+    def refresh():
+        # Called only after the protected worker validates its fixed HTTP request.
+        state.now = 12 if case == "expired" else 11
+        evidence = _mock_peer_profile()
+        if case == "offline_unknown":
+            evidence["egress_blocked"] = None
+        state.observe(object() if case == "replaced" else peer, evidence)
+        return probe.consume()
+
+    gate = Mock(side_effect=refresh)
+    attempt = isolation._Attempt(offline_sdk=True, before_post=gate)
+    result = isolation._run(UID, "text", 3, True, isolation.SAMPLES[0], attempt)
+    gate.assert_called_once_with()
+    assert not probe.consume()
+    child, = tracked[1].values()
+    assert not isolation.cleanup_pending(UID)
+    if case == "same":
+        state.accepted.assert_called_once_with(MOCK_ENDPOINT, MOCK_BODY)
+        assert child.poll() == 0 and result.status == "ok"
+        assert attempt.execution is isolation.Execution.CONFIRMED
+    else:
+        state.accepted.assert_not_called()
+        # Exit 3 requires a denial with zero HTTPX mock attempts.
+        assert child.poll() == 3 and result.status == "invalid"
+        assert attempt.execution is isolation.Execution.UNKNOWN
