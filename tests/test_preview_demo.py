@@ -595,3 +595,49 @@ def test_operator_native_handles_only_for_self():
     from tests.ollama_report import _observe_owner, _owner
 
     assert _observe_owner(lambda: [(True, os.getpid())], _owner) == "consistent_samples"
+
+
+def test_private_owner_report(tmp_path, capsys):
+    import json
+    from hashlib import sha256
+    from io import BytesIO
+    from zipfile import ZipFile
+    from tests._demo_bundle import build_owner_report
+
+    data = build_owner_report(Path(__file__).resolve().parents[1])
+    assert sha256(data).hexdigest() == "0303730d8eabddde626a883864f39c652b8bb1a2c507321744d25129bf2d7f3f"
+    with capsys.disabled():
+        print("Owner report SHA256", sha256(data).hexdigest(), flush=True)
+    with ZipFile(BytesIO(data)) as archive:
+        assert sorted(archive.namelist()) == ["README.txt", "SHA256SUMS.txt", "ollama_report.py", "run_owner.py"]
+        archive.extractall(tmp_path)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    for line in before["SHA256SUMS.txt"].decode().splitlines():
+        digest, name = line.split("  ")
+        assert sha256(before[name]).hexdigest() == digest
+
+    def launch(*args, code=0):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "run_owner.py", *args],
+            stdin=subprocess.DEVNULL, cwd=tmp_path, capture_output=True, timeout=10,
+        )
+        assert result.returncode == code and not result.stderr
+        report = json.loads(result.stdout)
+        assert report["admitted"] is False
+        return report
+
+    if sys.platform == "win32":
+        from tests.ollama_report import _listeners
+        if _listeners():
+            pytest.fail("Reserved diagnostic port occupied on test host")
+    report = launch("--owner")
+    assert report["listener"] == ("absent" if sys.platform == "win32" else "unsupported")
+    assert report["owner"] == "not_selected"
+    assert report["identity"] == report["isolation"] == "unverified"
+    assert launch("--owner", "private-marker", code=2)["error"] == "invalid_invocation"
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+    script = tmp_path / "ollama_report.py"
+    script.write_bytes(before[script.name] + b"\n# changed\n")
+    assert launch("--owner", code=2) == {"error": "invalid_package", "admitted": False}
+    script.unlink()
+    assert launch("--owner", code=2) == {"error": "invalid_package", "admitted": False}
