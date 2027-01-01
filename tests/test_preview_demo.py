@@ -481,3 +481,63 @@ def test_private_draft_delivery(tmp_path, capsys):
     before[DRAFT_NAME] = b"invalid"
     (tmp_path / DRAFT_NAME).write_bytes(before[DRAFT_NAME])
     assert json.loads(launch(batch, "--json", code=1)) == error
+
+
+def test_operator_listener_observation():
+    import struct
+    from unittest.mock import Mock
+    from tests.ollama_report import _binding, _rows
+
+    def table(pid, address=b"\x7f\0\0\1", port=11435):
+        return struct.pack("<II4s", 1, 2, address) + struct.pack(">H", port) + bytes(10) + struct.pack("<I", pid)
+
+    one = list(_rows(table(21), 2))
+    assert one == [(True, 21)]
+    assert list(_rows(table(21) + bytes(64), 2)) == one
+    assert _binding(lambda: list(_rows(table(21) + b"x", 2))) == "unknown"
+    assert _binding(lambda: one) == "loopback_observed"
+    assert _binding(Mock(side_effect=[one, list(_rows(table(22), 2))])) == "changed"
+    assert _binding(lambda: list(_rows(table(21, port=11434), 2))) == "absent"
+    assert _binding(lambda: list(_rows(table(21, bytes(4)), 2))) == "unexpected_binding"
+    v6 = struct.pack("<I", 1) + bytes(20) + struct.pack(">H", 11435) + bytes(30) + struct.pack("<I", 23)
+    assert _binding(lambda: one + list(_rows(v6, 23))) == "unexpected_binding"
+    assert _binding(lambda: list(_rows(table(0), 2))) == "unknown"
+    assert _binding(lambda: list(_rows(table(1)[:-1], 2))) == "unknown"
+    assert _binding(Mock(side_effect=[one, OSError("private-marker")])) == "unknown"
+
+
+def test_operator_report_command(tmp_path):
+    import json
+    from tests.ollama_report import VERSION, DIGEST
+
+    script = tmp_path / "ollama_report.py"
+    script.write_bytes(Path(__file__).with_name(script.name).read_bytes())
+
+    def report(*args, code=0):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", script.name, *args],
+            cwd=tmp_path, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+        assert result.returncode == code and not result.stderr
+        assert len(result.stdout) < 512 and b"private-marker" not in result.stdout
+        data = json.loads(result.stdout)
+        assert data["admitted"] is False
+        return data
+
+    observed = report()
+    assert observed["reported_offline"] == observed["reported_version"] == observed["reported_digest"] == "unknown"
+    if sys.platform == "win32":
+        if observed["listener"] == "unknown":
+            # Surface a safe API/structure failure in CI without logging rows.
+            from tests.ollama_report import _listeners
+            _listeners()
+        assert observed["listener"] in ("absent", "changed", "unexpected_binding", "loopback_observed")
+    else:
+        assert observed["listener"] == "unsupported"
+    match = report("--reported", VERSION, DIGEST, "yes")
+    assert match["reported_version"] == match["reported_digest"] == "match"
+    assert match["identity"] == match["isolation"] == "unverified"
+    mismatch = report("--reported", "private-marker", "private-marker", "no")
+    assert mismatch["reported_version"] == mismatch["reported_digest"] == "mismatch"
+    assert mismatch["reported_offline"] == "no"
+    assert report("private-marker", code=2)["error"] == "invalid_arguments"
+    assert list(tmp_path.iterdir()) == [script]
