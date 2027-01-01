@@ -431,3 +431,53 @@ runpy.run_module("gideon.preview_stdin", run_name="__main__")
     )
     assert result.returncode == 2 and not result.stderr
     assert json.loads(result.stdout) == {"version": 1, "status": "rejected"}
+
+
+def test_private_draft_delivery(tmp_path, capsys):
+    import json
+    import os
+    from hashlib import sha256
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    from tests._demo_bundle import DRAFT_NAME, build_draft_bundle
+
+    data = build_draft_bundle(Path(__file__).resolve().parents[1])
+    assert sha256(data).hexdigest() == "2edc75e913f7fff4681f4f8fe57ca0417487d4c8772356e7a0ea4aacd0408d7d"
+    with ZipFile(BytesIO(data)) as archive:
+        assert sorted(archive.namelist()) == sorted(
+            [DRAFT_NAME, "run_draft.py", "README.txt", "SHA256SUMS.txt"])
+        archive.extractall(tmp_path)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    for line in before["SHA256SUMS.txt"].decode().splitlines():
+        digest, name = line.split("  ")
+        assert sha256(before[name]).hexdigest() == digest
+    with capsys.disabled():
+        print("Draft ZIP SHA256", sha256(data).hexdigest(), flush=True)
+        print("Draft wheel SHA256", sha256(before[DRAFT_NAME]).hexdigest(), flush=True)
+
+    env = {"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}
+    env.update(TMPDIR=str(tmp_path), TEMP=str(tmp_path), TMP=str(tmp_path))
+
+    def launch(raw, *flags, code=0, **extra):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "run_draft.py", *flags],
+            cwd=tmp_path, env={**env, **extra}, input=raw, capture_output=True, timeout=150,
+        )
+        assert result.returncode == code and not result.stderr
+        assert b"private-marker" not in result.stdout
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+        return result.stdout
+
+    single = (b'{"version":1,"kind":"PROCESS_STARTED","name":"private-marker",'
+              b'"process":"demo.exe","enabled":true}')
+    batch = b'{"version":1,"rules":[{"id":"private-marker","preview":' + single + b'}]}'
+    assert json.loads(launch(single, "--single", "--json")) == {
+        "version": 1, "status": "ok", "rules": 1, "matches": 0, "possible": 1}
+    assert "Правил: 1. Все выключены. Совпадений: 0." in launch(batch).decode()
+    assert json.loads(launch(batch[:-1], "--json", code=2)) == {"version": 1, "status": "rejected"}
+    error = {"version": 1, "status": "environment_error"}
+    assert json.loads(launch(batch, "--json", code=1, VIRTUAL_ENV="active")) == error
+    before[DRAFT_NAME] = b"invalid"
+    (tmp_path / DRAFT_NAME).write_bytes(before[DRAFT_NAME])
+    assert json.loads(launch(batch, "--json", code=1)) == error

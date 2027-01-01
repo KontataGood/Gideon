@@ -105,7 +105,11 @@ WHEEL_STEM = "gideon_preview_demo-2.0.0.dev0"
 WHEEL_NAME = WHEEL_STEM + "-py3-none-any.whl"
 
 
-def build_preview_wheel(root: Path) -> bytes:
+DRAFT_STEM = "gideon_preview_demo-2.0.0.dev1"
+DRAFT_NAME = DRAFT_STEM + "-py3-none-any.whl"
+
+
+def build_preview_wheel(root: Path, *, draft=False) -> bytes:
     """Private CI fixture for an empty venv only. Shares the gideon namespace."""
     from base64 import urlsafe_b64encode
 
@@ -115,11 +119,15 @@ def build_preview_wheel(root: Path) -> bytes:
     with ZipFile(BytesIO(payload)) as source:
         files = {name: source.read(name) for name in V2_SOURCES}
 
-    info = WHEEL_STEM + ".dist-info/"
+    if draft:
+        name = "gideon/preview_stdin.py"
+        files[name] = (root / name).read_text(encoding="utf-8").encode()
+    stem = DRAFT_STEM if draft else WHEEL_STEM
+    info = stem + ".dist-info/"
     files[info + "METADATA"] = (
-        b"Metadata-Version: 2.1\nName: gideon-preview-demo\nVersion: 2.0.0.dev0\n"
-        b"Requires-Python: >=3.12,<3.13\nSummary: Offline preview only\n\n"
-    )
+        f"Metadata-Version: 2.1\nName: gideon-preview-demo\nVersion: {stem.split('-')[1]}\n"
+        "Requires-Python: >=3.12,<3.13\nSummary: Offline preview only\n\n"
+    ).encode("ascii")
     files[info + "WHEEL"] = (
         b"Wheel-Version: 1.0\nGenerator: preview-ci\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
     )
@@ -151,6 +159,41 @@ Linux: python3.12 -I -S -B run_preview.py
 виртуальное расписание и сравнение интервалов. Дождитесь сообщения об
 удалении окружения. При аварийном прерывании возможен остаток временных
 файлов. Не используйте существующее окружение и не запускайте от администратора.
+""".encode(),
+    }
+    files["SHA256SUMS.txt"] = _digest(files).encode()
+    return _archive(files)
+
+
+def build_draft_bundle(root: Path) -> bytes:
+    """Separate from the immutable five-command demo."""
+    wheel = build_preview_wheel(root, draft=True)
+    if sha256(wheel).hexdigest() != "75343d59810bf6d48e35dc013212a2458322db1e2911eddc4128079da87df45f":
+        raise ValueError("Unreviewed draft wheel")
+    files = {
+        DRAFT_NAME: wheel,
+        "run_draft.py": (root / "tests/run_draft.py").read_text(encoding="utf-8").encode(),
+        "README.txt": """Gideon Preview 2.0.0.dev1 · только синтетические примеры
+Модуль stdin из a6d06bf1768d948bbb28c919f94583c5a8a1406b.
+Нужен CPython 3.12 с venv и ensurepip. Сверьте SHA-256 ZIP отдельно.
+Распакуйте в пустую папку, откройте там терминал вне venv и Conda.
+Не устанавливайте wheel вручную и не запускайте от администратора.
+
+Windows PowerShell
+$r = '{"version":1,"kind":"PROCESS_STARTED","name":"Sample","process":"demo.exe","enabled":true}'
+$r | py -3.12 -I -S -B run_draft.py --single --json
+('{"version":1,"rules":[{"id":"sample","preview":' + $r + '}]}') | py -3.12 -I -S -B run_draft.py --json
+
+Linux
+echo '{"version":1,"kind":"PROCESS_STARTED","name":"Sample","process":"demo.exe","enabled":true}' | python3.12 -I -S -B run_draft.py --single --json
+
+Ожидается status ok, rules 1, matches 0, possible 1. Все правила выключены.
+Уберите --json для текста. Один объект с --single до 4096 байт, иначе
+набор до 16 правил и 8192 байт. UTF-8 без BOM. Закройте канал.
+Коды выхода: 0 успех, 1 environment_error, 2 rejected, 3 timeout.
+5 секунд на чтение после установки. Окружение создаётся и удаляется
+при каждом запуске. При аварии или ошибке очистка не гарантирована.
+Не вводите личные данные или секреты. Команды могут остаться в истории.
 """.encode(),
     }
     files["SHA256SUMS.txt"] = _digest(files).encode()
