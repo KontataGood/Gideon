@@ -15,9 +15,12 @@ def _rows(raw, family):
     if not 4 <= len(raw) <= LIMIT:
         raise ValueError
     count, = struct.unpack_from("<I", raw)
-    if len(raw) != 4 + count * stride:
-        raise ValueError
-    for start in range(4, len(raw), stride):
+    # The supplied allocation may exceed the table. Only dwNumEntries
+    # describes rows. Refuse truncation and any non-zero trailing data.
+    end = 4 + count * stride
+    if end > len(raw) or any(raw[end:]):
+        raise ValueError("Invalid TCP table extent")
+    for start in range(4, end, stride):
         if struct.unpack_from(">H", raw, start + port)[0] == PORT:
             exact = family == 2 and raw[start + 4:start + 8] == b"\x7f\0\0\1"
             yield exact, struct.unpack_from("<I", raw, start + owner)[0]
@@ -34,10 +37,10 @@ def _listeners():
     for family in (2, 23):
         size = c.c_uint32()
         if read(None, c.byref(size), 0, family, 3, 0) != 122 or not 4 <= size.value <= LIMIT:
-            raise OSError
+            raise OSError("TCP table size unavailable")
         buf = c.create_string_buffer(size.value)
         if read(buf, c.byref(size), 0, family, 3, 0) or size.value > len(buf):
-            raise OSError
+            raise OSError("TCP table read failed")
         rows.extend(_rows(buf.raw[:size.value], family))
     return rows
 
