@@ -198,3 +198,38 @@ echo '{"version":1,"kind":"PROCESS_STARTED","name":"Sample","process":"demo.exe"
     }
     files["SHA256SUMS.txt"] = _digest(files).encode()
     return _archive(files)
+
+
+def build_owner_report(root: Path) -> bytes:
+    """Standalone diagnostic, no application, transport or TCP test harness."""
+    files = {name: (root / "tests" / name).read_text(encoding="utf-8").encode()
+             for name in ("ollama_report.py", "run_owner.py")}
+    files["README.txt"] = """Gideon · проверка владельца порта Windows · #175
+Исходник 5a5e955f5f5f2a1e190e219d541dff1a77696d7a
+
+Сверьте SHA-256 ZIP с отдельно переданным значением. Распакуйте в новую
+пустую папку и откройте там PowerShell. Нужен CPython 3.12, без установки
+пакетов и прав администратора. Не запускайте сервер специально.
+
+py -3.12 -I -S -B run_owner.py --owner
+
+При необходимости передайте только строку JSON. Ключи и логи не нужны.
+Проверяется хеш скрипта, затем читаются системные таблицы слушающих TCP
+портов IPv4 и IPv6. Только для единственного точного 127.0.0.1:11435
+проверяется время создания и живость владельца. Нет подключений, POST,
+управления процессами, записи отчёта или запуска модели.
+
+listener absent — слушатель не найден. Это нормально при выключенном сервере.
+unexpected_binding — другая или лишняя привязка. changed — выборки различаются.
+loopback_observed — наблюдался ожидаемый адрес. unsupported — не Windows.
+owner consistent_samples — выборки владельца согласованы. changed — разошлись.
+not_selected — цель не выбрана. unknown — проверка не дала надёжного результата.
+Не повышайте права при отказе. При invalid_package прекратите проверку.
+
+expected_* — исторические ориентиры. Версия сервера, модель и изоляция сети
+не проверяются. Подлинность процесса и привязка к конкретному соединению
+не доказаны. admitted всегда false. Это диагностика, не разрешение на запуск.
+Эксперимент #176 с TCP существует только в тестах и в комплект не входит.
+""".encode()
+    files["SHA256SUMS.txt"] = _digest(files).encode()
+    return _archive(files)
