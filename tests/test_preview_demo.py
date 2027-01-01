@@ -493,6 +493,8 @@ def test_operator_listener_observation():
 
     one = list(_rows(table(21), 2))
     assert one == [(True, 21)]
+    assert list(_rows(table(21) + bytes(64), 2)) == one
+    assert _binding(lambda: list(_rows(table(21) + b"x", 2))) == "unknown"
     assert _binding(lambda: one) == "loopback_observed"
     assert _binding(Mock(side_effect=[one, list(_rows(table(22), 2))])) == "changed"
     assert _binding(lambda: list(_rows(table(21, port=11434), 2))) == "absent"
@@ -524,6 +526,10 @@ def test_operator_report_command(tmp_path):
     observed = report()
     assert observed["reported_offline"] == observed["reported_version"] == observed["reported_digest"] == "unknown"
     if sys.platform == "win32":
+        if observed["listener"] == "unknown":
+            # Surface a safe API/structure failure in CI without logging rows.
+            from tests.ollama_report import _listeners
+            _listeners()
         assert observed["listener"] in ("absent", "changed", "unexpected_binding", "loopback_observed")
     else:
         assert observed["listener"] == "unsupported"
