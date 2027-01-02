@@ -1644,3 +1644,60 @@ def test_bound_get_after_final_grant(cut, expected):
     from tests._connection_probe import observe_bound_get
 
     assert observe_bound_get(None, cut=cut) == expected
+
+
+@pytest.mark.parametrize("cut", range(5), ids=["offer", "reserve", "commit", "grant", "result"])
+@pytest.mark.parametrize("fault", ["lost", "duplicate", "other_call"])
+def test_grant_model_fault_at_each_handoff(cut, fault):
+    from tests._grant_model import Peer, frame
+
+    host, worker = Peer(host=True), Peer(host=False)
+    route = (host, worker, host, worker, host)
+    markers = (b"?", b"+", b"!", b">", b"=")
+    wire = frame(b"?")
+    for index, receiver in enumerate(route):
+        if wire is None:
+            break
+        assert wire == frame(markers[index])
+        if index == cut and fault == "lost":
+            break
+        if index == cut and fault == "other_call":
+            wire = frame(markers[index], call=b"X" * 8)
+        output = receiver.receive(wire, allowed=True, clean_exit=index == 4)
+        if index == cut and fault == "duplicate":
+            assert receiver.receive(wire) is None
+        wire = output
+
+    # No compensating retransmission. Even a late valid frame cannot revive a closed peer.
+    host.close()
+    worker.close()
+    for receiver, marker in zip(route, markers):
+        assert receiver.receive(frame(marker)) is None
+    if fault == "duplicate":
+        # A reply already in flight can still reach the opposite side.
+        assert host.grants == int(cut >= 1)
+        assert worker.writes == int(cut >= 2)
+        expected = ("DENIED", "UNKNOWN", "UNKNOWN", "CONFIRMED", "CONFIRMED")[cut]
+    else:
+        assert host.grants == int(cut >= 3)
+        assert worker.writes == int(cut >= 4)
+        expected = "UNKNOWN" if cut >= 3 else "DENIED"
+    assert host.outcome() == expected
+
+
+def test_grant_model_requires_clean_exit_and_exact_approval():
+    from tests._grant_model import Peer, frame
+    from gideon.ai._synthetic_worker import FRAME_LIMIT
+
+    assert len(frame(b"?")) == 55 <= FRAME_LIMIT
+    for approval in (False, None, 1):
+        host = Peer(host=True)
+        assert host.receive(frame(b"?")) == frame(b"+")
+        assert host.receive(frame(b"!"), allowed=approval) is None
+        assert host.receive(frame(b"!")) is None and host.grants == 0
+    host = Peer(host=True)
+    host.receive(frame(b"?"))
+    assert host.receive(frame(b"!"), allowed=True) == frame(b">")
+    host.receive(frame(b"="), clean_exit=False)
+    host.receive(frame(b"="), clean_exit=True)
+    assert host.outcome() == "UNKNOWN"
