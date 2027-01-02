@@ -641,3 +641,38 @@ def test_private_owner_report(tmp_path, capsys):
     assert launch("--owner", code=2) == {"error": "invalid_package", "admitted": False}
     script.unlink()
     assert launch("--owner", code=2) == {"error": "invalid_package", "admitted": False}
+
+
+def test_batch_demo_compare_and_explicit_memory_only_apply():
+    module = "gideon.batch_demo"
+    preview = run_demo(module=module)
+    applied = run_demo("--apply", module=module)
+    for result in (preview, applied):
+        assert result.returncode == 0 and not result.stderr
+        assert "До импорта (ревизия 0): правил 1, выключено 0, совпадений 1." in result.stdout
+        assert "При импорте: правил 3, выключено 2, совпадений 1." in result.stdout
+    assert "Итог (ревизия 0): правил 1, выключено 0, совпадений 1." in preview.stdout
+    assert "Итог (ревизия 1): правил 3, выключено 2, совпадений 1." in applied.stdout
+    assert run_demo(module=module).stdout == preview.stdout
+    invalid = run_demo("--apply", "private-marker", module=module)
+    assert invalid.returncode == 2 and not invalid.stdout and "private-marker" not in invalid.stderr
+
+
+def test_batch_demo_failed_candidate_never_reaches_apply(monkeypatch, capsys):
+    from gideon import batch_demo
+    from gideon.core.batch_review import BatchReview
+    from gideon.core.rule_evaluation import Evaluation, EvaluationStatus
+
+    evaluate = batch_demo.evaluate_preview
+
+    def reject_batch(raw, event):
+        if len(batch_demo.decode_preview_set(raw)) > 1:
+            return Evaluation(EvaluationStatus.INVALID_RULES)
+        return evaluate(raw, event)
+
+    monkeypatch.setattr(sys, "argv", ["batch_demo", "--apply"])
+    monkeypatch.setattr(batch_demo, "evaluate_preview", reject_batch)
+    monkeypatch.setattr(BatchReview, "apply", lambda *_: pytest.fail("unexpected apply"))
+    assert batch_demo.main() == 1
+    out, err = capsys.readouterr()
+    assert not out and err.strip() == "Не удалось проверить пакет."
