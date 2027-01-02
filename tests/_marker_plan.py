@@ -5,6 +5,7 @@ from threading import Lock
 
 from gideon.ai.tool_call import ToolCall, ToolCallBatch
 from gideon.core.request_control import current_request_id
+from gideon.core.rule_preview import _decode
 from gideon.permissions import Permit
 from gideon.tools.base import Tool
 from gideon.tools.executor import ToolExecutor, ToolPermissionDenied
@@ -37,8 +38,23 @@ class MarkerRegistry(ToolRegistry):
 class Plan:
     request: str
     binding: bytes
-    tool: str = Marker.name
-    step: str = "mark"
+    tool: str
+    step: str
+
+    @classmethod
+    def parse(cls, raw, request, binding):
+        # Only the host supplies identity. No optional fields or coercion.
+        try:
+            doc = _decode(raw, limit=256)
+        except ValueError:
+            doc = None
+        if (type(doc) is dict and set(doc) == {"version", "steps"}
+                and type(doc["version"]) is int and doc["version"] == 1
+                and type(doc["steps"]) is list and len(doc["steps"]) == 1):
+            item = doc["steps"][0]
+            if item == {"tool": Marker.name, "arguments": {"step": "mark"}}:
+                return cls(request, binding, item["tool"], item["arguments"]["step"])
+        raise ToolPermissionDenied("Invalid fixture plan")
 
     def batch(self):
         return ToolCallBatch([ToolCall(self.tool, {"step": self.step})])
@@ -53,12 +69,12 @@ class PlanExecutor(ToolExecutor):
         self._lock = Lock()
         self._issued = self._spent = self._revoked = False
 
-    def propose(self, host, clock):
+    def propose(self, host, clock, raw):
         uid = current_request_id()
         if (self.plan is not None or host.outcome() != "CONFIRMED"
                 or host.identity[:16] != bytes.fromhex(uid)):
             raise ToolPermissionDenied("Missing confirmed result")
-        self.plan = Plan(uid, host.identity)
+        self.plan = Plan.parse(raw, uid, host.identity)
         self._clock = clock
         self._issued_at = clock()
         return self.plan.batch()
