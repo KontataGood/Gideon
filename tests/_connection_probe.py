@@ -77,7 +77,7 @@ def _client(port, control, request):
             control.send_bytes(b"?" + binding)
             grant = _read_binding(control)
             decision = b"y" if grant == b"+" + binding else b"n"
-            _sdk_get(port, original, attempt, decision, control, deadline)
+            _sdk_get(port, original, attempt, decision, control, deadline, binding=binding)
             return
         http = command == b"h"
         if http:
@@ -253,7 +253,7 @@ _OK = b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n" + _BODY
 _REDIRECT = b"HTTP/1.1 307 Redirect\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n"
 
 
-def _sdk_get(port, current, attempt, decision, control, deadline):
+def _sdk_get(port, current, attempt, decision, control, deadline, *, binding=None):
     # Spawned test client only. All deliberate connections already exist.
     blocked = []
 
@@ -270,6 +270,7 @@ def _sdk_get(port, current, attempt, decision, control, deadline):
     import httpx
     import ollama
 
+    pair = current.getpeername(), current.getsockname()
     host = f"http://{_LOCAL}:{port}"
     calls = []
 
@@ -316,6 +317,12 @@ def _sdk_get(port, current, attempt, decision, control, deadline):
                         control.send_bytes(bytes([marker]))
                         assert sock.recv(1) == bytes([expected])
                     raise AssertionError("Unexpected extra data")
+                if binding is not None:
+                    control.send_bytes(b"!" + binding)
+                    if _read_binding(control) != b">" + binding:
+                        raise Denied
+                    if sock is not current or (sock.getpeername(), sock.getsockname()) != pair:
+                        raise Denied
                 sock.settimeout(min(5, remaining()))
                 written.append(True)  # From here even partial writes are uncertain.
                 sock.sendall(_wire(port))
@@ -372,7 +379,10 @@ def _exchange(conn, listener, control, command, response):
             part = conn.recv(len(remaining))
             assert part and remaining.startswith(part)
             remaining = remaining[len(part):]
-        if response in _PARTIAL:
+        if response == "revoke_after":
+            # The whole GET has arrived. There is no response to confirm execution.
+            control.send_bytes(b"c")
+        elif response in _PARTIAL:
             conn.sendall(_OK[:-2])
             assert _byte(control) == b"p"
             if response == "cancel_wait":
@@ -466,7 +476,7 @@ def observe_watchdog(mode):
 
 
 
-def observe_bound_get(fault):
+def observe_bound_get(fault, *, check_ns=100, revoke=False, revoke_after=False):
     """Single-use grant on the private pipe, with optional post-check corruption."""
     request = token_bytes(16)
     with _session(request=request) as (conn, pair, listener, control, _), owner_check(conn) as check:
@@ -485,5 +495,17 @@ def observe_bound_get(fault):
             # Prefix, version, operation, request, instance, server and client.
             offset = {"operation": 2, "request": 3, "instance": 19, "peer": -1}[fault]
             grant[offset] ^= 1
+        # Host-only fixture ticks. A proposal is not permission to send.
+        issued_ns, ttl_ns = 100, 10
         control.send_bytes(bytes(grant))
-        return _exchange(conn, listener, control, b"n" if fault else b"s", "ok")
+        if fault:
+            return _exchange(conn, listener, control, b"n", "ok")
+        if _read_binding(control) != b"!" + binding:
+            raise ValueError("Unexpected commit request")
+        # Single host decision, no second commit on this private pipe.
+        approved = (not revoke and type(check_ns) is int
+                    and issued_ns <= check_ns < issued_ns + ttl_ns
+                    and consistent(conn, pair, check))
+        control.send_bytes((b">" if approved else b"-") + binding)
+        response = "revoke_after" if revoke_after else "ok"
+        return _exchange(conn, listener, control, b"s" if approved else b"n", response)
