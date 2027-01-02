@@ -69,12 +69,12 @@ class PlanExecutor(ToolExecutor):
         self._lock = Lock()
         self._issued = self._spent = self._revoked = False
 
-    def propose(self, host, clock, raw):
+    def propose(self, host, clock):
         uid = current_request_id()
         if (self.plan is not None or host.outcome() != "CONFIRMED"
                 or host.identity[:16] != bytes.fromhex(uid)):
             raise ToolPermissionDenied("Missing confirmed result")
-        self.plan = Plan.parse(raw, uid, host.identity)
+        self.plan = Plan.parse(host.confirmed_plan, uid, host.identity)
         self._clock = clock
         self._issued_at = clock()
         return self.plan.batch()
