@@ -1777,7 +1777,7 @@ def test_queued_native_grant_recovery(tracked, monkeypatch, tmp_path, case, reas
 @pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
 @pytest.mark.parametrize("case", [
     "approved", "worker_denied", "lost", "declined", "truthy", "tampered",
-    "expired", "revoked", "replay",
+    "expired", "revoked", "replay", "self_approved", "swapped",
 ])
 def test_verified_worker_to_one_host_step(tracked, monkeypatch, tmp_path, case):
     from secrets import token_bytes
@@ -1814,12 +1814,18 @@ def test_verified_worker_to_one_host_step(tracked, monkeypatch, tmp_path, case):
         hosts.append(host)
         exchange(tmp_path / "worker", host, lambda: case != "worker_denied", case == "lost")
         assert children[uid].poll() == 0 and not isolation.cleanup_pending(uid)
-        batch = executor.propose(host, clock)
+        raw = _MOCK_PLAN
+        if case == "self_approved":
+            raw = raw[:-1] + b',"approved":true}'
+        batch = executor.propose(host, clock, raw)
         if case == "tampered":
             batch.calls[0].arguments["step"] = "altered"
         return batch
 
     def before_effect(event):
+        if case == "swapped":
+            from dataclasses import replace
+            executor.plan = replace(executor.plan, step="altered")
         if case == "expired":
             clock.return_value = 15
         if case == "revoked":
@@ -1836,9 +1842,9 @@ def test_verified_worker_to_one_host_step(tracked, monkeypatch, tmp_path, case):
     host, = hosts
     expected = {"worker_denied": "DENIED", "lost": "UNKNOWN"}.get(case, "CONFIRMED")
     assert host.outcome() == expected
-    assert (executor.plan is None) == (expected != "CONFIRMED")
+    assert (executor.plan is None) == (expected != "CONFIRMED" or case == "self_approved")
     assert list(children) == [ticket.request_id]
-    if case in ("worker_denied", "lost", "tampered"):
+    if case in ("worker_denied", "lost", "tampered", "self_approved"):
         approval.assert_not_called()
     else:
         approval.assert_called_once_with("ai", "fixture_marker", {"step": "mark"})
@@ -1849,3 +1855,30 @@ def test_verified_worker_to_one_host_step(tracked, monkeypatch, tmp_path, case):
     else:
         assert reply is None and outcome.reason == "denied"
         assert outcome.status == ("partial" if case == "replay" else "failed")
+
+
+_MOCK_STEP = b'{"tool":"fixture_marker","arguments":{"step":"mark"}}'
+_MOCK_PLAN = b'{"version":1,"steps":[' + _MOCK_STEP + b']}'
+
+
+@pytest.mark.parametrize("raw", [
+    _MOCK_PLAN.replace(b'1', b'true'),
+    _MOCK_PLAN.replace(b'1', b'1.0'),
+    _MOCK_PLAN.replace(b'1', b'2'),
+    _MOCK_PLAN.replace(b'1', b'2,"version":1'),
+    _MOCK_PLAN.replace(b'"step"', br'"st\u0065p":"other","step"'),
+    _MOCK_PLAN.replace(_MOCK_STEP, b''),
+    _MOCK_PLAN.replace(_MOCK_STEP, _MOCK_STEP + b',' + _MOCK_STEP),
+    _MOCK_PLAN.replace(b'fixture_marker', b'unknown'),
+    _MOCK_PLAN.replace(b'"mark"', b'"other"'),
+    _MOCK_PLAN.replace(b'"mark"', b'"mark","extra":null'),
+    _MOCK_PLAN.replace(b'"tool"', b'"request":"fake","tool"'),
+    _MOCK_PLAN + b'{}',
+    _MOCK_PLAN + b'\xff',
+    _MOCK_PLAN.ljust(257),
+])
+def test_invalid_mock_plan_is_not_a_proposal(raw):
+    from tests._marker_plan import Plan, ToolPermissionDenied
+
+    with pytest.raises(ToolPermissionDenied, match="^Invalid fixture plan$"):
+        Plan.parse(raw, "fixture", b"host")
