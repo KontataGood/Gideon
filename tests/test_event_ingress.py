@@ -895,3 +895,83 @@ def test_interrupted_clock_retires_bridge_receipts_without_swallowing_cancel(hos
         assert not seen
     finally:
         assert bridge.stop()
+
+
+@pytest.mark.parametrize("listener_fails", [False, True])
+def test_preview_deferred_cycle_stays_in_original_window(listener_fails):
+    from collections import deque
+
+    from gideon.core.ingress_bridge import IngressBridge, ProcessSignal, Publication
+    from gideon.core.preview_bus import PreviewEventBus
+
+    source, bus = Source(), PreviewEventBus()
+    clock = Mock(return_value=100)
+    ingress = EventIngress(source, ProcessSignal, clock=clock, capacity=2,
+                           ttl_ns=10, allow_children=True)
+    bridge = IngressBridge(ingress, bus)
+    kind = ProcessSignal.PROCESS_STARTED
+    later, seen = deque(maxlen=2), []
+
+    def listen(event):
+        name = event.data["process"]
+        seen.append(name)
+        if name == "branch" and listener_fails:
+            raise RuntimeError("synthetic")
+        if name in ("A", "B"):
+            later.append("B" if name == "A" else "A")
+
+    def start():
+        key = ingress.prepare(source, kind, "ProcessWatcher", {"process": "A"})
+        root = ingress.deliver(source, key).pending
+        assert bridge.forward(source, key) == root.event_id
+        return key, root
+
+    def append(key, parent, name):
+        return ingress.append_child(source, key, parent, kind, "ProcessWatcher", {"process": name})
+
+    bus.subscribe_all(listen)
+    try:
+        key, root = start()
+        # The listener only proposes names. The host retains original receipts
+        # and processes each suggestion after synchronous dispatch has returned.
+        child = append(key, root, later.popleft())
+        assert child.root_id == root.root_id and child.cause_id == root.event_id
+        result = bridge.forward_child(source, key, root, child)
+        assert result.publication is Publication.PUBLISHED
+        assert bridge.forward_child(source, key, root, child) == result
+        with pytest.raises(Denied, match="repeat"):
+            append(key, child, later.popleft())
+        with pytest.raises(Denied, match="inactive"):
+            bridge.forward_child(source, key, root, replace(child))
+        assert seen == ["A", "B"] and not later
+
+        clock.return_value = 103
+        second, parent = start()
+        peer = append(second, parent, later.popleft())
+        with pytest.raises(Denied, match="cause"):
+            bridge.forward_child(source, second, root, peer)
+        assert bridge.forward_child(source, second, parent, peer).publication is Publication.PUBLISHED
+        clock.return_value = 110
+        with pytest.raises(Denied, match="inactive"):
+            bridge.forward_child(source, key, root, child)
+        assert seen == ["A", "B", "A", "B"]
+        with pytest.raises(Denied, match="repeat"):
+            append(second, peer, later.popleft())
+
+        branch = append(second, parent, "branch")
+        if listener_fails:
+            with pytest.raises(RuntimeError, match="synthetic"):
+                bridge.forward_child(source, second, parent, branch)
+        else:
+            bridge.forward_child(source, second, parent, branch)
+        status = bridge.forward_child(source, second, parent, branch)
+        assert status.publication is (Publication.UNKNOWN if listener_fails else Publication.PUBLISHED)
+        leaf = append(second, branch, "leaf")
+        if listener_fails:
+            with pytest.raises(Denied, match="unpublished parent"):
+                bridge.forward_child(source, second, branch, leaf)
+        else:
+            bridge.forward_child(source, second, branch, leaf)
+        assert seen == ["A", "B", "A", "B", "branch"] + ([] if listener_fails else ["leaf"])
+    finally:
+        assert bridge.stop()
