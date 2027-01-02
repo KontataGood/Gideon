@@ -11,6 +11,10 @@ def frame(marker, *, request=b"R" * 16, call=b"C" * 8):
     return FRAME.pack(marker, 2, 1, request, call, b"N" * 16, LOCAL, 40001, LOCAL, 40002)
 
 
+# Only the native pipe fixture appends this fixed-width mock response.
+PLAN = b'{"version":1,"steps":[{"tool":"fixture_marker","arguments":{"step":"mark"}}]}'
+
+
 class Peer:
     """One prevalidated synthetic binding. Consume each transition before output."""
 
@@ -21,6 +25,7 @@ class Peer:
             (b"+", b"!"), (b">", b"=")]
         self.grants = self.writes = 0
         self.confirmed = False
+        self.confirmed_plan = None
 
     def close(self):
         self.steps.clear()
@@ -66,7 +71,7 @@ def _pipe_worker():
         reply = peer.receive(data)
         if reply is None:
             return 2
-        writer.write(reply)
+        writer.write(reply + PLAN if peer.writes else reply)
         writer.flush()
     return 0 if peer.writes == 1 and not reader.read(1) else 2
 
