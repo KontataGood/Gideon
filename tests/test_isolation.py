@@ -1616,3 +1616,18 @@ def test_worker_requires_bound_get_grant(fault):
     from tests._connection_probe import observe_bound_get
 
     assert observe_bound_get(fault) == (b"n" if fault else b"o")
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Owned loopback fixture")
+@pytest.mark.parametrize("tick,revoke,after,expected", [
+    (109, False, False, b"o"),  # Last admissible tick, one GET.
+    (109, True, False, b"n"),   # Revoked at the same tick before commit.
+    (110, False, False, b"n"),  # Exclusive expiry.
+    (111, False, False, b"n"),
+    (99, False, False, b"n"),   # Clock regressed before issue.
+    (109, False, True, b"c"),   # One GET observed, cancelled with outcome UNKNOWN.
+])
+def test_bound_get_final_decision(tick, revoke, after, expected):
+    from tests._connection_probe import observe_bound_get
+
+    assert observe_bound_get(None, check_ns=tick, revoke=revoke, revoke_after=after) == expected
