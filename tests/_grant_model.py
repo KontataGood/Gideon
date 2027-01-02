@@ -62,10 +62,13 @@ def _pipe_worker():
     import sys
 
     reader, writer = sys.stdin.buffer, sys.stdout.buffer
-    identity = reader.read(25)
-    if len(identity) != 25 or identity[24] not in PLANS:
+    identity = reader.read(24)
+    # This fixed mock sees only the synthetic utterance, never a host operation ID.
+    command = reader.read(9)
+    choice = {b"demo note": 1, b"demo star": 2}.get(command)
+    if len(identity) != 24 or choice is None:
         return 2
-    peer = Peer(host=False, request=identity[:16], call=identity[16:24], operation=identity[24])
+    peer = Peer(host=False, request=identity[:16], call=identity[16:], operation=choice)
     writer.write(peer.record(b"?"))
     writer.flush()
     for _ in range(2):
