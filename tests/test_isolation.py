@@ -2182,3 +2182,76 @@ def test_closed_marker_exchange(tracked, monkeypatch, case):
     else:
         expected = isolation.Execution.NOT_SENT if case == "early" else isolation.Execution.UNKNOWN
         assert execution is expected and proposal is None
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native marker review")
+@pytest.mark.parametrize("case", [
+    "ok", "request", "call", "canonical", "changed", "truthy", "expired", "revoked",
+    "scope_exit", "cancelled",
+])
+def test_v4_request_bound_permit(tracked, monkeypatch, case):
+    from contextvars import copy_context
+    from copy import copy
+    from dataclasses import replace
+    from gideon.ai import _marker_exchange as marker
+    from gideon.ai.tool_call import ToolCall
+    from gideon.permissions import Permit
+
+    make, children, _ = tracked
+    queue = make(workers=1)
+    instance = agent()
+    effects = []
+    confirm = Mock(return_value=1 if case == "truthy" else True)
+    clock = Mock(return_value=10)
+    monkeypatch.setattr(marker, "_review_time", clock)
+
+    def chat(**_):
+        with marker.review_marker("demo star") as (state, review):
+            assert state is isolation.Execution.CONFIRMED
+            plan = review.proposal
+            candidate = plan
+            call = ToolCall("fixture_marker", {"step": "flag"}, plan.call)
+            if case == "request":
+                candidate = replace(plan, request="other")
+            if case == "canonical":
+                candidate = replace(plan, operation=1, canonical=_MOCK_PLAN)
+            if case == "call":
+                call = replace(call, call_id="other")
+            permit = review.authorize(candidate, call, confirm)
+            assert copy(review).authorize(plan, call, confirm) is None
+            if case in ("request", "canonical", "call", "truthy"):
+                assert permit is None
+            else:
+                assert isinstance(permit, Permit) and permit.valid()
+                if case == "changed":
+                    call.arguments["step"] = "mark"
+                if case == "expired":
+                    clock.return_value = 15
+                if case == "revoked":
+                    review.revoke()
+                if case == "cancelled":
+                    queue.cancel(plan.request)
+                if case == "scope_exit":
+                    context = copy_context()
+                elif permit.consume():
+                    effects.append(call.arguments["step"])
+                if case != "scope_exit":
+                    assert not copy(permit).consume()
+        if case == "scope_exit":
+            assert not context.run(permit.consume)
+        with pytest.raises(ValueError):
+            with marker.review_marker("demo star"):
+                pytest.fail("Unexpected second review")
+        return "checked"
+
+    instance._ai.chat.side_effect = chat
+    ticket = queue.submit(instance, "demo star", timeout=8)
+    reply, outcome = ticket.result(timeout=10)
+    assert (reply, outcome.reason) == ((None, "cancelled") if case == "cancelled"
+                                       else ("checked", "ok"))
+    assert list(children) == [ticket.request_id] and children[ticket.request_id].poll() == 0
+    assert effects == (["flag"] if case == "ok" else [])
+    if case in ("request", "canonical", "call"):
+        confirm.assert_not_called()
+    else:
+        confirm.assert_called_once_with("ai", "fixture_marker", {"step": "flag"})
