@@ -267,19 +267,22 @@ def _transfer_host(expected_endpoint, expected_body, *, verify_peer=False):
     observed = None
     generation = 0
 
-    def observe(instance, evidence):
+    monitor = None
+
+    def observe(instance, evidence, *, observer, lost_events):
         # Trusted synthetic observer only. Never use a caller-supplied service name as identity.
-        nonlocal active, peer, observed, generation
-        valid = _preflight(evidence, mock_profile=True) and type(instance) is object
+        nonlocal active, peer, observed, generation, monitor
+        valid = (_preflight(evidence, mock_profile=True) and type(instance) is object
+                 and type(observer) is object and type(lost_events) is int and lost_events == 0)
         with lock:
             generation += 1
             if (not valid or type(state.now) is not int or state.now < 0
                     or (observed is not None and state.now < observed)):
-                active = peer = observed = None
+                active = peer = observed = monitor = None
                 return
-            if instance is not peer:
+            if instance is not peer or observer is not monitor:
                 active = None
-            peer, observed = instance, state.now
+            peer, observed, monitor = instance, state.now, observer
 
     if verify_peer:
         state.observe = observe
@@ -826,10 +829,10 @@ def test_probe_peer_at_dispatch(case):
     from gideon.ai.offline_admission import ProbeAdmission
 
     state, approve, _, _ = _transfer_host(MOCK_ENDPOINT, MOCK_BODY, verify_peer=True)
-    call, instance = object(), object()
+    call, instance, observer = object(), object(), object()
     state.now = 10
     if case != "missing":
-        state.observe(instance, _mock_peer_profile())
+        state.observe(instance, _mock_peer_profile(), observer=observer, lost_events=0)
     approve(call, True)
     probe = ProbeAdmission(state.bind(call), MOCK_ENDPOINT, "fixture", "a" * 64, MOCK_BODY)
     state.now = {"expired": 12, "rollback": 9, "stale": 10}.get(case, 11)
@@ -839,9 +842,9 @@ def test_probe_peer_at_dispatch(case):
         "cloud": {"no_cloud": "0"}, "unknown": {"egress_blocked": None},
     }.get(case, {}))
     if case != "no_refresh":
-        state.observe(object() if case in ("replacement", "restored") else instance, evidence)
+        state.observe(object() if case in ("replacement", "restored") else instance, evidence, observer=observer, lost_events=0)
     if case == "restored":
-        state.observe(instance, _mock_peer_profile())
+        state.observe(instance, _mock_peer_profile(), observer=observer, lost_events=0)
     if case == "stale":
         state.now = 11
     assert probe.consume() is (case == "ok")
@@ -877,12 +880,12 @@ def test_expired_peer_window_cannot_revive_at_previous_observation():
     from gideon.ai._offline_ollama import MOCK_BODY, MOCK_ENDPOINT
 
     state, approve, _, _ = _transfer_host(MOCK_ENDPOINT, MOCK_BODY, verify_peer=True)
-    instance, call = object(), object()
+    instance, call, observer = object(), object(), object()
     state.now = 10
-    state.observe(instance, _mock_peer_profile())
+    state.observe(instance, _mock_peer_profile(), observer=observer, lost_events=0)
     approve(call, True)
     state.now = 11
-    state.observe(instance, _mock_peer_profile())
+    state.observe(instance, _mock_peer_profile(), observer=observer, lost_events=0)
     attempt = state.reserve(call)
     state.now = 12
     assert not attempt(MOCK_ENDPOINT, MOCK_BODY)
