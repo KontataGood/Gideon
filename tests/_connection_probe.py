@@ -1,8 +1,10 @@
 """Test only. Separate loopback client, private control pipe, optional fixed synthetic GET."""
 import os
+import select
 import socket
 import struct
 import sys
+from time import monotonic
 from contextlib import ExitStack, contextmanager
 from multiprocessing import get_context
 
@@ -46,6 +48,7 @@ def _client(port, control):
                 control.send_bytes(struct.pack("!4sH", socket.inet_aton(address), number))
             return pair
 
+        deadline = monotonic() + 60  # One test budget, including setup.
         original = connect()
         attempt = _attempt(original, announce(original))
         command = _byte(control)
@@ -64,9 +67,10 @@ def _client(port, control):
         else:
             raise ValueError
         announce(current)
-        owner_ok = _byte(control) == b"y"
+        decision = _byte(control)
+        owner_ok = decision == b"y"
         if http:
-            _sdk_get(port, current, attempt, owner_ok, control)
+            _sdk_get(port, current, attempt, decision, control, deadline)
             return
         calls = []
         attempt(current, owner_ok, calls.append)
@@ -196,7 +200,10 @@ def observe_dispatch(command, *, response=None):
         # Even a valid new connection to the same owner cannot inherit the grant.
         if not consistent(current, pair, check):
             raise RuntimeError("Second observation failed")
-        parent.send_bytes(b"n" if command == b"n" else b"y")
+        decision = b"n" if command == b"n" else b"y"
+        if response in _PARTIAL:
+            decision = b"v"
+        parent.send_bytes(b"e" if response == "expired" else decision)
         if response is not None:
             return _exchange(current, listener, parent, command, response)
         calls, = _byte(parent)
@@ -210,7 +217,13 @@ def _wire(port):
             "Connection: close\r\n\r\n").encode("ascii")
 
 
-def _sdk_get(port, current, attempt, approved, control):
+_PARTIAL = ("slow", "cancel_wait", "partial_loss", "split")
+_BODY = b'{"models":[]}'
+_OK = b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n" + _BODY
+_REDIRECT = b"HTTP/1.1 307 Redirect\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n"
+
+
+def _sdk_get(port, current, attempt, decision, control, deadline):
     # Spawned test client only. All deliberate connections already exist.
     blocked = []
 
@@ -224,7 +237,6 @@ def _sdk_get(port, current, attempt, approved, control):
         if key.upper().startswith("OLLAMA_") or key.upper().endswith("_PROXY"):
             del os.environ[key]
 
-    import http.client
     import httpx
     import ollama
 
@@ -234,27 +246,60 @@ def _sdk_get(port, current, attempt, approved, control):
     class Denied(Exception):
         pass
 
+    class Cancelled(Exception):
+        pass
+
+    # Private barrier messages advance the clock, never the deadline.
+    elapsed = 60 if decision == b"e" else 0
+
+    def remaining():
+        nonlocal elapsed
+        if control.poll():
+            signal = _byte(control)
+            if signal == b"c":
+                raise Cancelled
+            assert signal == b"t"
+            elapsed += 30
+        left = deadline - (monotonic() + elapsed)
+        if left <= 0:
+            raise TimeoutError
+        return left
+
+    written = []
+
     class Pinned(httpx.BaseTransport):
         def handle_request(self, request):
             calls.append(1)
             if (len(calls) != 1 or request.method != "GET"
                     or request.url != httpx.URL(host + "/api/tags") or request.content):
                 raise AssertionError("Unexpected SDK request")
-            sent = []
 
             def write(sock):
+                sock.settimeout(min(5, remaining()))
+                written.append(True)  # From here even partial writes are uncertain.
                 sock.sendall(_wire(port))
-                sent.append(True)
 
-            attempt(current, approved, write)
-            if not sent:
+            attempt(current, decision in (b"y", b"e", b"v"), write)
+            if not written:
                 raise Denied
-            with http.client.HTTPResponse(current) as reply:
-                reply.begin()
-                data = reply.read(65)
-                if len(data) > 64:
-                    raise ValueError
-                return httpx.Response(reply.status, headers=reply.getheaders(), content=data)
+            # Exact fixture frames only. No unbounded buffered HTTP reads.
+            data = b""
+            while True:
+                if not select.select([current], [], [], min(.05, remaining()))[0]:
+                    continue
+                current.settimeout(min(5, remaining()))
+                chunk = current.recv(128 - len(data))
+                if not chunk:
+                    raise EOFError
+                data += chunk
+                remaining()
+                if data == _OK:
+                    return httpx.Response(200, content=_BODY)
+                if data == _REDIRECT:
+                    return httpx.Response(307, headers={"Location": "/other"})
+                assert _OK.startswith(data) or _REDIRECT.startswith(data)
+                if decision == b"v" and len(data) in (len(_OK) - 2, len(_OK) - 1):
+                    control.send_bytes(b"p")  # Partial body consumed.
 
     client = ollama.Client(host=host, transport=Pinned(), trust_env=False,
                            follow_redirects=False, timeout=5)
@@ -263,7 +308,11 @@ def _sdk_get(port, current, attempt, approved, control):
         result = b"o"
     except Denied:
         result = b"n"
-    except http.client.RemoteDisconnected:
+    except TimeoutError:
+        result = b"t" if written else b"e"
+    except Cancelled:
+        result = b"c" if written else b"n"
+    except (EOFError, ConnectionError):
         result = b"u"
     except ollama.ResponseError as error:
         assert error.status_code == 307
@@ -275,22 +324,36 @@ def _sdk_get(port, current, attempt, approved, control):
 
 
 def _exchange(conn, listener, control, command, response):
-    import select
-
     conn.settimeout(10)
-    if command == b"s":
+    if command == b"s" and response != "expired":
         remaining = _wire(listener.getsockname()[1])
         while remaining:
             part = conn.recv(len(remaining))
             assert part and remaining.startswith(part)
             remaining = remaining[len(part):]
-        if response == "ok":
-            conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{"models":[]}')
-        elif response == "redirect":
-            conn.sendall(b"HTTP/1.1 307 Redirect\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n")
+        if response in _PARTIAL:
+            conn.sendall(_OK[:-2])
+            assert _byte(control) == b"p"
+            if response == "cancel_wait":
+                control.send_bytes(b"c")
+            elif response == "partial_loss":
+                conn.shutdown(socket.SHUT_WR)
+            else:
+                control.send_bytes(b"t")
+                conn.sendall(_OK[-2:-1])
+                assert _byte(control) == b"p"
+                if response == "slow":
+                    control.send_bytes(b"t")
+                else:
+                    conn.sendall(_OK[-1:])
         else:
-            assert response == "lost"
-        conn.shutdown(socket.SHUT_WR)
+            if response == "ok":
+                conn.sendall(_OK)
+            elif response == "redirect":
+                conn.sendall(_REDIRECT)
+            else:
+                assert response == "lost"
+            conn.shutdown(socket.SHUT_WR)
     result = _byte(control)
     assert conn.recv(1) == b""  # EOF after exactly one GET or zero bytes
     assert not select.select([listener], [], [], 0)[0]
