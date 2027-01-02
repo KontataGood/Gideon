@@ -2107,3 +2107,78 @@ def test_marker_factory_rejects_inexact_profile(queued, strict, key):
 
     with pytest.raises(ValueError, match="Invalid synthetic marker profile"):
         AIFactory.create_client("synthetic", "marker", key, queued=queued, strict_shutdown=strict)
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native marker exchange")
+@pytest.mark.parametrize("case", [
+    "note", "star", "operation", "request", "call", "payload", "early", "late", "exit",
+])
+def test_closed_marker_exchange(tracked, monkeypatch, case):
+    from gideon.ai import _marker_exchange as marker
+
+    make, children, _ = tracked
+    clock = Mock(return_value=0)
+    queue = make(workers=1, clock=clock)
+    instance = agent()
+    observed = []
+    command = "demo star" if case == "star" else "demo note"
+    wait = isolation._wait
+
+    if case == "early":
+        ready = isolation._sdk_marker_ready
+
+        def expire(stream):
+            clock.return_value = 2
+            return ready(stream)
+
+        monkeypatch.setattr(isolation, "_sdk_marker_ready", expire)
+
+    # Remaining faults at the host read boundary, after a real guarded exit.
+    def observe(child, seconds):
+        exited = wait(child, seconds)
+        if exited and child.stdin.closed and not observed:
+            if case == "late":
+                clock.return_value = 2
+            elif case == "exit":
+                child.returncode = 2
+            elif case in ("operation", "request", "call", "payload"):
+                read = child.stdout.read
+
+                def corrupt(size):
+                    data = read(size)
+                    if size == 27 and case != "payload":
+                        offset = {"operation": 2, "request": 3, "call": 19}[case]
+                        return data[:offset] + bytes([data[offset] ^ 3]) + data[offset + 1:]
+                    return data.replace(b'"mark"', b'"flag"') if case == "payload" else data
+
+                monkeypatch.setattr(child.stdout, "read", corrupt)
+        return exited
+
+    monkeypatch.setattr(isolation, "_wait", observe)
+
+    def chat(**_):
+        observed.append(marker.queued_marker(command))
+        isolation.checkpoint()
+        if observed[-1][1] is None:
+            raise isolation.ProviderError("Marker unconfirmed")
+        return "finished"
+
+    instance._ai.chat.side_effect = chat
+    ticket = queue.submit(instance, command, timeout=2)
+    reply, outcome = ticket.result(timeout=6)
+    expected = "ok" if case in ("note", "star") else "provider_failure"
+    assert outcome.reason == ("deadline" if case in ("early", "late") else expected)
+    assert instance._ai.chat.call_count == 1
+    child, = children.values()
+    assert child.poll() is not None and child.stdin.closed and child.stdout.closed
+    assert not isolation.cleanup_pending(ticket.request_id)
+    (execution, proposal), = observed
+    if case in ("note", "star"):
+        assert execution is isolation.Execution.CONFIRMED
+        assert proposal.request == ticket.request_id and len(bytes.fromhex(proposal.call)) == 8
+        assert proposal.operation == (2 if case == "star" else 1)
+        assert proposal.canonical == (_MOCK_PLAN.replace(b'"mark"', b'"flag"')
+                                      if case == "star" else _MOCK_PLAN)
+    else:
+        expected = isolation.Execution.NOT_SENT if case == "early" else isolation.Execution.UNKNOWN
+        assert execution is expected and proposal is None

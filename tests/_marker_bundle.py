@@ -80,6 +80,14 @@ def build():
     files[source] = files[source].replace(
         b"        AIFactory.preflight(self.config, section, provider, model, queued, strict, ai)\n", b"", 1
     )
+    source = "gideon/ai/isolation.py"
+    files[source] = files[source].replace(
+        b"""        if mode == "marker" and guarded and admitted:
+            from gideon.ai._marker_exchange import _exchange
+            status = _exchange(child, uid, call, deadline, attempt)
+        elif admitted and monotonic() < deadline:""",
+        b"        if admitted and monotonic() < deadline:", 1
+    )
     for module, symbol in SHELLS.items():
         body = "pass" if module.startswith("tools/") else 'raise RuntimeError("Disabled")'
         files[f"gideon/{module}.py"] = (

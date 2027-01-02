@@ -275,7 +275,10 @@ def _supervise(request_id, mode, timeout, guarded, sample, attempt):
         else:
             admitted = not guarded or _admit_linux(child, deadline)
         checkpoint()
-        if admitted and monotonic() < deadline:
+        if mode == "marker" and guarded and admitted:
+            from gideon.ai._marker_exchange import _exchange
+            status = _exchange(child, uid, call, deadline, attempt)
+        elif admitted and monotonic() < deadline:
             if attempt is not None:
                 attempt.execution = Execution.UNKNOWN
             if child.stdin.write(frame) != len(frame):

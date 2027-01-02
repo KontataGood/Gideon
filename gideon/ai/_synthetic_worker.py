@@ -58,9 +58,36 @@ def parse_request(frame):
     return match.groups() if match else None
 
 
+# v4 is a closed two-command protocol. No socket, SDK or tool invocation.
+MARKER_PLANS = {
+    1: b'{"version":1,"steps":[{"tool":"fixture_marker","arguments":{"step":"mark"}}]}',
+    2: b'{"version":1,"steps":[{"tool":"fixture_marker","arguments":{"step":"flag"}}]}',
+}
+
+
+def _marker_worker(header, stream, writer):
+    match = re.fullmatch(rb"v4 (demo note|demo star) ([0-9a-f]{32}) ([0-9a-f]{16})\n", header)
+    if not match:
+        return 2
+    command, uid, call = match.groups()
+    op = 1 if command == b"demo note" else 2
+    binding = b"4" + bytes([op]) + bytes.fromhex((uid + call).decode("ascii"))
+    for offer, expected in ((b"?", b"+"), (b"!", b">")):
+        writer.write(offer + binding)
+        writer.flush()
+        if stream.read(1 + len(binding)) != expected + binding:
+            return 2
+    if stream.read(1):
+        return 2
+    writer.write(b"=" + binding + MARKER_PLANS[op])
+    return 0
+
+
 def main():
     stream = sys.stdin.buffer.raw  # no buffered lock held at interpreter shutdown
     header = stream.readline(FRAME_LIMIT + 1)
+    if header.startswith(b"v4 ") and not sys.argv[1:]:
+        return _marker_worker(header, stream, sys.stdout.buffer)
     gated = header == b"gate-v1\n" and sys.argv[1:] == ["--offline-sdk"]
     if gated:
         header = stream.readline(FRAME_LIMIT + 1)
