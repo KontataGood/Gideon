@@ -1772,3 +1772,80 @@ def test_queued_native_grant_recovery(tracked, monkeypatch, tmp_path, case, reas
         assert len(children) == 2 and len({item.identity for _, item in calls}) == 2
     finally:
         assert app.stop(timeout=5)
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
+@pytest.mark.parametrize("case", [
+    "approved", "worker_denied", "lost", "declined", "truthy", "tampered",
+    "expired", "revoked", "replay",
+])
+def test_verified_worker_to_one_host_step(tracked, monkeypatch, tmp_path, case):
+    from secrets import token_bytes
+
+    from gideon.core import assistant
+    from gideon.core.event_type import EventType
+    from tests._grant_model import Peer
+    from tests._marker_plan import Marker, MarkerRegistry, PlanExecutor
+    from tests._native_grant import exchange
+    from tests.test_assistant import FakeConfig, FakePlatform
+
+    _, children, _ = tracked
+    monkeypatch.setattr(assistant.PlatformFactory, "create", FakePlatform)
+    monkeypatch.setattr(assistant, "load_system_prompt", lambda: "Fixture")
+    monkeypatch.setattr(assistant, "ToolRegistry", MarkerRegistry)
+    monkeypatch.setattr(assistant, "ToolExecutor", PlanExecutor)
+    clock = Mock(return_value=10)
+    approval = Mock(return_value={"declined": False, "truthy": 1}.get(case, True))
+    ai, marker = Mock(), Marker()
+    app = assistant.Gideon(ai=ai, config=FakeConfig(), queued=True, confirm_tool=approval)
+    app.tools.register(marker)
+    assert app.tools.get_all() == [marker]
+    executor = app.tool_executor
+    hosts = []
+
+    def chat(**kwargs):
+        uid = isolation.current_request_id()
+        if hosts:
+            if case == "replay":
+                return executor.plan.batch()
+            assert marker.effects == ["mark"]
+            return "marked"
+        host = Peer(host=True, request=bytes.fromhex(uid), call=token_bytes(8))
+        hosts.append(host)
+        exchange(tmp_path / "worker", host, lambda: case != "worker_denied", case == "lost")
+        assert children[uid].poll() == 0 and not isolation.cleanup_pending(uid)
+        batch = executor.propose(host, clock)
+        if case == "tampered":
+            batch.calls[0].arguments["step"] = "altered"
+        return batch
+
+    def before_effect(event):
+        if case == "expired":
+            clock.return_value = 15
+        if case == "revoked":
+            executor.revoke()
+
+    ai.chat.side_effect = chat
+    app.event_bus.subscribe(EventType.TOOL_STARTED, before_effect)
+    app.start()
+    try:
+        ticket = app.submit("fixture", timeout=8)
+        reply, outcome = ticket.result(timeout=12)
+    finally:
+        assert app.stop(timeout=5)
+    host, = hosts
+    expected = {"worker_denied": "DENIED", "lost": "UNKNOWN"}.get(case, "CONFIRMED")
+    assert host.outcome() == expected
+    assert (executor.plan is None) == (expected != "CONFIRMED")
+    assert list(children) == [ticket.request_id]
+    if case in ("worker_denied", "lost", "tampered"):
+        approval.assert_not_called()
+    else:
+        approval.assert_called_once_with("ai", "fixture_marker", {"step": "mark"})
+    assert marker.effects == (["mark"] if case in ("approved", "replay") else [])
+    assert outcome.completed == len(marker.effects) and outcome.uncertain == 0
+    if case == "approved":
+        assert (reply, outcome.status, outcome.reason) == ("marked", "success", "ok")
+    else:
+        assert reply is None and outcome.reason == "denied"
+        assert outcome.status == ("partial" if case == "replay" else "failed")
