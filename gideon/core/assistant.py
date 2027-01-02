@@ -102,6 +102,7 @@ class Gideon:
                 "must be an integer greater than or equal to 2."
             )
 
+        AIFactory.preflight(self.config, section, provider, model, queued, strict, ai)
         # Platform
         self.platform = PlatformFactory.create()
 
