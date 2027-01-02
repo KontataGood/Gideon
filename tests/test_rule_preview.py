@@ -2451,3 +2451,35 @@ def test_toggle_review_cancel_foreign_invalid_and_stale():
         stale.confirm(changes)
     assert repo.snapshot() is winner
     assert evaluate_current(repo, winner, event).matched_ids == ("item-0",)
+
+
+def test_preview_bus_keeps_observed_process_across_listeners_and_retry():
+    from gideon.core.event_ingress import EventIngress, Source
+    from gideon.core.ingress_bridge import IngressBridge
+    from gideon.core.preview_bus import PreviewEventBus
+
+    source, bus = Source(), PreviewEventBus()
+    ingress = EventIngress(source, ProcessSignal, clock=lambda: 1, capacity=2, ttl_ns=5)
+    bridge = IngressBridge(ingress, bus)
+    raw = encode_preview_set((PreviewEntry("demo", ProcessStartedPreview("Test", "demo.exe", True)),))
+    seen = []
+    signal = ProcessSignal.PROCESS_STARTED
+
+    def mutate(event):
+        event.data["process"] = "demo.exe"
+        bus.unsubscribe(signal, mutate)
+        bus.subscribe_all(lambda e: seen.append(("late", e.data["process"])))
+
+    bus.subscribe(signal, mutate)
+    bus.subscribe_all(lambda e: seen.append(("match", evaluate_preview(raw, e).matched_ids)))
+    try:
+        for name in ("other.exe", "demo.exe"):
+            key = ingress.prepare(source, signal, "ProcessWatcher", {"process": name})
+            receipt = bridge.forward(source, key)
+            assert bridge.forward(source, key) == receipt
+        assert seen == [("match", ()), ("match", ("demo",)), ("late", "demo.exe")]
+        with pytest.raises(ValueError):
+            bus.publish(Event(signal, {"process": ["demo.exe"]}))
+        assert len(seen) == 3
+    finally:
+        assert bridge.stop()
