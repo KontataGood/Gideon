@@ -720,3 +720,71 @@ def test_private_batch_zip(tmp_path, capsys):
                 assert f"Итог (ревизия {revision})" in result.stdout
             assert contents() == original
     assert not folder.exists()
+
+
+def test_rule_workflow_package(tmp_path, capsys):
+    import os
+    from hashlib import sha256
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    from tests._demo_bundle import build_workflow, WORKFLOW_REVISION
+
+    payload = build_workflow(Path(__file__).resolve().parents[1])
+    digest = sha256(payload).hexdigest()
+    assert digest == "f5d13054051467fa50651d2d20dd2f9cd787f2c01d2fc38ef6cc9bc5b5da2c9b"
+    with capsys.disabled():
+        print("Workflow SHA256", digest, len(payload), flush=True)
+    with ZipFile(BytesIO(payload)) as archive:
+        assert archive.testzip() is None
+        archive.extractall(tmp_path)
+    manifest = (tmp_path / "MANIFEST.txt").read_text(encoding="utf-8")
+    assert WORKFLOW_REVISION in manifest
+    files = {p.relative_to(tmp_path).as_posix(): p.read_bytes()
+             for p in tmp_path.rglob("*") if p.is_file()}
+    assert manifest.split("SHA-256\n")[1] == "".join(
+        f"{sha256(data).hexdigest()}  {name}\n"
+        for name, data in sorted(files.items()) if name != "MANIFEST.txt")
+    for args in ([], ["--apply"], ["--apply", "private-marker"]):
+        result = subprocess.run(
+            [sys.executable, "-B", "-S", "-m", "gideon.rule_workflow", *args],
+            cwd=tmp_path, env={k: v for k, v in os.environ.items() if k.upper() == "SYSTEMROOT"},
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=10, encoding="utf-8")
+        if len(args) == 2:
+            assert result.returncode == 2 and not result.stdout and "private-marker" not in result.stderr
+            continue
+        assert result.returncode == 0 and not result.stderr
+        assert "1 · Импорт двух выключенных правил · совпадения: original" in result.stdout
+        assert "Прогноз: first" in result.stdout
+        if args:
+            assert "2 · Применено · совпадения: first" in result.stdout
+            assert "3 · Правки отменены · совпадения: original" in result.stdout
+            assert "4 · Исходный набор восстановлен" in result.stdout
+        else:
+            assert "1 · Выбор отменён без применения" in result.stdout
+            assert "2 · Исходный набор восстановлен" in result.stdout
+            assert "Применено" not in result.stdout
+    assert files == {p.relative_to(tmp_path).as_posix(): p.read_bytes()
+                     for p in tmp_path.rglob("*") if p.is_file()}
+
+
+def test_rule_workflow_conflict_before_final_restore(monkeypatch, capsys):
+    from gideon import rule_workflow as workflow
+
+    commit = workflow.PreviewRepository.replace
+    observed = []
+
+    def interleave(repo, raw, *, expected_revision):
+        if expected_revision == 3:
+            current = repo.snapshot()
+            winner = commit(repo, repo.export_current(current), expected_revision=3)
+            observed.append((repo, winner))
+        return commit(repo, raw, expected_revision=expected_revision)
+
+    monkeypatch.setattr(workflow.PreviewRepository, "replace", interleave)
+    monkeypatch.setattr(sys, "argv", ["rule_workflow", "--apply"])
+    assert workflow.main() == 1
+    (repo, winner), = observed
+    assert repo.snapshot() is winner and len(winner.entries) == 3
+    out, err = capsys.readouterr()
+    assert not out and "Итог не подтверждён" in err

@@ -269,3 +269,37 @@ demo.exe — условное имя. Все данные встроены. Ни
         "SHA-256\n" + _digest(files)
     ).encode()
     return _archive(files)
+
+
+WORKFLOW_REVISION = "8c70983654471079a253d04e018d430dc84ca384"
+
+
+def build_workflow(root: Path) -> bytes:
+    """Keep only one entry point, built on the reviewed Batch 184 subset."""
+    with ZipFile(BytesIO(build_batch(root))) as batch:
+        files = {name: batch.read(name) for name in batch.namelist()
+                 if name.endswith(".py") and name != "gideon/batch_demo.py"}
+    for name in ("gideon/rule_workflow.py", "gideon/core/toggle_review.py",
+                 "gideon/core/batch_undo.py"):
+        files[name] = (root / name).read_text(encoding="utf-8").encode()
+    files["README.txt"] = """Gideon · Демонстрация правил в памяти
+Распакуйте в пустую папку. Откройте в ней терминал с Python 3.12.
+В Linux вместо python можно использовать python3. Установка не нужна.
+
+Посмотреть прогноз и отменить выбор
+python -B -S -m gideon.rule_workflow
+
+Применить переключения в памяти и автоматически отменить их
+python -B -S -m gideon.rule_workflow --apply
+
+В обоих случаях программа импортирует два выключенных примера и в конце
+проверяет восстановление исходного набора. В режиме --apply совпадение
+изменится с original на first и вернётся к original. demo.exe — только
+строка. Нет реальных действий, сохранения, моделей и подключения к сети.
+Каждый запуск независим. Для удаления достаточно удалить папку.
+""".encode()
+    files["MANIFEST.txt"] = (
+        f"Gideon workflow | sources {WORKFLOW_REVISION}\n"
+        "LF, UTF-8. ProcessSignal only. In-memory repository only.\nSHA-256\n" + _digest(files)
+    ).encode()
+    return _archive(files)
