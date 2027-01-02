@@ -1581,3 +1581,17 @@ def test_sdk_get_on_selected_socket(command, response, result):
     from tests._connection_probe import observe_dispatch
 
     assert observe_dispatch(command, response=response) == result
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Owned loopback fixture")
+@pytest.mark.parametrize("response,expected", [
+    ("expired", b"e"),        # No GET, setup consumed the entire budget.
+    ("split", b"o"),          # Partial body completes within budget.
+    ("slow", b"t"),           # Unknown after two 30s advances, no renewal.
+    ("cancel_wait", b"c"),    # Unknown after cancellation during body read.
+    ("partial_loss", b"u"),   # Unknown after truncated body.
+])
+def test_selected_get_absolute_deadline(response, expected):
+    from tests._connection_probe import observe_dispatch
+
+    assert observe_dispatch(b"s", response=response) == expected
