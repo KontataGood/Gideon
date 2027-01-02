@@ -1,4 +1,4 @@
-"""Test only. Separate loopback client, private control pipe, no TCP payload."""
+"""Test only. Separate loopback client, private control pipe, optional fixed synthetic GET."""
 import os
 import socket
 import struct
@@ -49,6 +49,9 @@ def _client(port, control):
         original = connect()
         attempt = _attempt(original, announce(original))
         command = _byte(control)
+        http = command == b"h"
+        if http:
+            command = _byte(control)
         if command == b"x":
             return
         if command == b"r":
@@ -62,6 +65,9 @@ def _client(port, control):
             raise ValueError
         announce(current)
         owner_ok = _byte(control) == b"y"
+        if http:
+            _sdk_get(port, current, attempt, owner_ok, control)
+            return
         calls = []
         attempt(current, owner_ok, calls.append)
         attempt(original, True, calls.append)  # Cannot revive a consumed selection.
@@ -172,12 +178,14 @@ def owned_pair():
         yield conn, expected
 
 
-def observe_dispatch(command):
+def observe_dispatch(command, *, response=None):
     """Interpose a deterministic barrier after the original owner check."""
     with _session() as (conn, expected, listener, parent), ExitStack() as stack:
         first = stack.enter_context(owner_check(conn))
         if not consistent(conn, expected, first):
             raise RuntimeError("Initial observation failed")
+        if response is not None:
+            parent.send_bytes(b"h")
         parent.send_bytes(command)
         current = conn
         if command == b"r":
@@ -189,7 +197,101 @@ def observe_dispatch(command):
         if not consistent(current, pair, check):
             raise RuntimeError("Second observation failed")
         parent.send_bytes(b"n" if command == b"n" else b"y")
+        if response is not None:
+            return _exchange(current, listener, parent, command, response)
         calls, = _byte(parent)
         if not consistent(current, pair, check):
             raise RuntimeError("Unexpected TCP payload or disconnect")
         return expected[0] == pair[0], expected == pair, calls
+
+
+def _wire(port):
+    return (f"GET /api/tags HTTP/1.1\r\nHost: {_LOCAL}:{port}\r\n"
+            "Connection: close\r\n\r\n").encode("ascii")
+
+
+def _sdk_get(port, current, attempt, approved, control):
+    # Spawned test client only. All deliberate connections already exist.
+    blocked = []
+
+    def guard(event, args):
+        if event in ("socket.connect", "socket.getaddrinfo"):
+            blocked.append(event)
+            raise PermissionError
+
+    sys.addaudithook(guard)
+    for key in list(os.environ):
+        if key.upper().startswith("OLLAMA_") or key.upper().endswith("_PROXY"):
+            del os.environ[key]
+
+    import http.client
+    import httpx
+    import ollama
+
+    host = f"http://{_LOCAL}:{port}"
+    calls = []
+
+    class Denied(Exception):
+        pass
+
+    class Pinned(httpx.BaseTransport):
+        def handle_request(self, request):
+            calls.append(1)
+            if (len(calls) != 1 or request.method != "GET"
+                    or request.url != httpx.URL(host + "/api/tags") or request.content):
+                raise AssertionError("Unexpected SDK request")
+            sent = []
+
+            def write(sock):
+                sock.sendall(_wire(port))
+                sent.append(True)
+
+            attempt(current, approved, write)
+            if not sent:
+                raise Denied
+            with http.client.HTTPResponse(current) as reply:
+                reply.begin()
+                data = reply.read(65)
+                if len(data) > 64:
+                    raise ValueError
+                return httpx.Response(reply.status, headers=reply.getheaders(), content=data)
+
+    client = ollama.Client(host=host, transport=Pinned(), trust_env=False,
+                           follow_redirects=False, timeout=5)
+    try:
+        assert client.list().models == []
+        result = b"o"
+    except Denied:
+        result = b"n"
+    except http.client.RemoteDisconnected:
+        result = b"u"
+    except ollama.ResponseError as error:
+        assert error.status_code == 307
+        result = b"r"
+    assert len(calls) == 1 and not blocked
+    current.shutdown(socket.SHUT_WR)
+    control.send_bytes(result)
+    _byte(control)
+
+
+def _exchange(conn, listener, control, command, response):
+    import select
+
+    conn.settimeout(10)
+    if command == b"s":
+        remaining = _wire(listener.getsockname()[1])
+        while remaining:
+            part = conn.recv(len(remaining))
+            assert part and remaining.startswith(part)
+            remaining = remaining[len(part):]
+        if response == "ok":
+            conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{"models":[]}')
+        elif response == "redirect":
+            conn.sendall(b"HTTP/1.1 307 Redirect\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n")
+        else:
+            assert response == "lost"
+        conn.shutdown(socket.SHUT_WR)
+    result = _byte(control)
+    assert conn.recv(1) == b""  # EOF after exactly one GET or zero bytes
+    assert not select.select([listener], [], [], 0)[0]
+    return result
