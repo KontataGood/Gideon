@@ -1701,3 +1701,17 @@ def test_grant_model_requires_clean_exit_and_exact_approval():
     host.receive(frame(b"="), clean_exit=False)
     host.receive(frame(b"="), clean_exit=True)
     assert host.outcome() == "UNKNOWN"
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Owned IPC fixture")
+@pytest.mark.parametrize("fault,status,outcome", [
+    ("none", "complete", "CONFIRMED"),
+    ("early", "truncated", "DENIED"),
+    ("short", "truncated", "UNKNOWN"),
+    ("extra", "trailing", "UNKNOWN"),
+    ("stall", "deadline", "UNKNOWN"),
+])
+def test_grant_stream_exchange(fault, status, outcome):
+    from tests._grant_stream import exchange
+
+    assert exchange(fault) == (status, outcome)
