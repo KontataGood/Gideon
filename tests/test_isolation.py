@@ -2021,3 +2021,43 @@ def test_marker_demo_open_pipe_without_confirmation():
             if child.poll() is None:
                 child.kill()
                 child.wait(timeout=5)
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
+def test_private_marker_bundle(tmp_path):
+    import os
+    import subprocess
+    from hashlib import sha256
+    from io import BytesIO
+    from zipfile import ZipFile
+    from tests._marker_bundle import build
+
+    raw = build()
+    assert sha256(raw).hexdigest() == "80d861a867f114db9afc83e062871c2f8fc413dd20a43e4db68f1dfc1eae6102"
+    root = tmp_path / "clean extraction"
+    scratch = tmp_path / "worker scratch"
+    scratch.mkdir()
+    with ZipFile(BytesIO(raw)) as archive:
+        assert archive.testzip() is None
+        archive.extractall(root)
+
+    def snapshot():
+        return {p.relative_to(root).as_posix(): sha256(p.read_bytes()).hexdigest()
+                for p in root.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    manifest = (root / "MANIFEST.txt").read_text(encoding="utf-8").splitlines()
+    assert manifest[0] == "Source 996e2d9344a88ad92aeac04c31fc80bc1e1da0af"
+    assert manifest[1:] == [f"{digest}  {name}" for name, digest in sorted(before.items())
+                            if name != "MANIFEST.txt"]
+    env = {**os.environ, **dict.fromkeys(("TEMP", "TMP", "TMPDIR"), str(scratch))}
+    for data, code, expected in (
+        (b"demo note\nyes\n", 0, b"Memory only: mark once."),
+        (b"demo star\nno\n", 1, b"Declined. No effect."),
+        (b"demo note yes\n", 2, b"No plan."),
+    ):
+        run = subprocess.run([sys.executable, "-I", "-S", "-B", "run_demo.py"],
+                             input=data, capture_output=True, cwd=root, env=env, timeout=30)
+        assert (run.returncode, run.stderr) == (code, b""), run.stdout
+        assert expected in run.stdout and run.stdout.count(b"Memory only:") == int(code == 0)
+        assert not list(scratch.iterdir()) and snapshot() == before
