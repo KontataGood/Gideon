@@ -1,5 +1,6 @@
 """One-shot, synthetic command demo. Run only as python -B -m tests.marker_demo."""
 
+import logging
 import os
 import sys
 from pathlib import Path
@@ -112,6 +113,8 @@ def main():
 
 
 if __name__ == "__main__":
+    # Expected refusals already have a public status. Keep lifecycle errors visible.
+    logging.getLogger("gideon.diagnostics").setLevel(logging.ERROR)
     try:
         raise SystemExit(main())
     except (Exception, KeyboardInterrupt):
