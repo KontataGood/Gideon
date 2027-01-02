@@ -70,7 +70,8 @@ def exchange(folder, host, before_grant, drop):
             raise RuntimeError("Native guard unavailable")
         if isolation._wait(child, 0):
             raise RuntimeError("Premature exit")
-        send(host.identity)
+        operation = host.operation
+        send(host.identity + bytes([operation]))
         send(host.receive(receive()))
         commit = receive()
         allowed = before_grant()
@@ -85,7 +86,7 @@ def exchange(folder, host, before_grant, drop):
         result = _read_final(child.stdout)
         left()
         if (child.returncode == 0 and allowed and not drop
-                and result == host.record(b"=") + model.PLAN):
+                and host.operation == operation and result == host.record(b"=") + model.PLANS[operation]):
             host.receive(result[:model.FRAME.size], clean_exit=True)
             if host.outcome() == "CONFIRMED":
                 host.confirmed_plan = result[model.FRAME.size:]

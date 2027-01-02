@@ -1775,13 +1775,13 @@ def test_queued_native_grant_recovery(tracked, monkeypatch, tmp_path, case, reas
 
 
 _FINAL_FAULTS = ("short", "other_request", "other_call", "wrong_step", "self_approved",
-                 "noncanonical", "trailing", "late")
+                 "noncanonical", "trailing", "late", "valid_swap", "whole_swap")
 
 
 @pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
 @pytest.mark.parametrize("case", [
     "approved", "worker_denied", "lost", "declined", "truthy", "tampered",
-    "expired", "revoked", "replay", "swapped", *_FINAL_FAULTS,
+    "expired", "revoked", "replay", "swapped", "flag", "call_conflict", "plan_conflict", *_FINAL_FAULTS,
 ])
 def test_verified_worker_to_one_host_step(tracked, monkeypatch, tmp_path, case):
     from secrets import token_bytes
@@ -1811,6 +1811,10 @@ def test_verified_worker_to_one_host_step(tracked, monkeypatch, tmp_path, case):
                 return wire[:offset] + bytes([wire[offset] ^ 1]) + wire[offset + 1:]
             size = _native_grant.model.FRAME.size
             header, payload = wire[:size], wire[size:]
+            if case in ("valid_swap", "whole_swap"):
+                if case == "whole_swap":
+                    header = header[:2] + b"\x02" + header[3:]
+                return header + payload.replace(b'"mark"', b'"flag"')
             return header + {
                 "short": payload[:-1],
                 "wrong_step": payload.replace(b'"mark"', b'"skip"'),
@@ -1832,27 +1836,35 @@ def test_verified_worker_to_one_host_step(tracked, monkeypatch, tmp_path, case):
     assert app.tools.get_all() == [marker]
     executor = app.tool_executor
     hosts = []
+    step = "flag" if case in ("flag", "replay", "revoked", "expired") else "mark"
+    operation = 2 if step == "flag" else 1
 
     def chat(**kwargs):
         uid = isolation.current_request_id()
         if hosts:
             if case == "replay":
                 return executor.plan.batch()
-            assert marker.effects == ["mark"]
+            assert marker.effects == [step]
             return "marked"
-        host = Peer(host=True, request=bytes.fromhex(uid), call=token_bytes(8))
+        host = Peer(host=True, request=bytes.fromhex(uid), call=token_bytes(8), operation=operation)
         hosts.append(host)
         exchange(tmp_path / "worker", host, lambda: case != "worker_denied", case == "lost")
         assert children[uid].poll() == 0 and not isolation.cleanup_pending(uid)
         batch = executor.propose(host, clock)
         if case == "tampered":
-            batch.calls[0].arguments["step"] = "altered"
+            batch.calls[0].arguments["step"] = "flag"
         return batch
 
     def before_effect(event):
         if case == "swapped":
             from dataclasses import replace
-            executor.plan = replace(executor.plan, step="altered")
+            executor.plan = replace(executor.plan, step="flag", operation=2,
+                                    canonical=_native_grant.model.PLANS[2])
+        if case == "call_conflict":
+            host, = hosts
+            host.identity = host.identity[:-1] + bytes([host.identity[-1] ^ 1])
+        if case == "plan_conflict":
+            hosts[0].confirmed_plan = _native_grant.model.PLANS[2]
         if case == "expired":
             clock.return_value = 15
         if case == "revoked":
@@ -1872,17 +1884,24 @@ def test_verified_worker_to_one_host_step(tracked, monkeypatch, tmp_path, case):
         expected = "UNKNOWN"
         assert ai.chat.call_count == host.grants == 1
     assert host.outcome() == expected
-    assert host.confirmed_plan == (_MOCK_PLAN if expected == "CONFIRMED" else None)
+    canonical = _MOCK_PLAN.replace(b'"mark"', b'"' + step.encode() + b'"')
+    if expected == "CONFIRMED":
+        assert executor._proposal.canonical == canonical
+        assert executor._proposal.operation == operation
+        assert executor._proposal.request == ticket.request_id
+        assert executor._proposal.expires == 15
+    else:
+        assert host.confirmed_plan is None
     assert (executor.plan is None) == (expected != "CONFIRMED")
     assert children[ticket.request_id].poll() == 0 and not isolation.cleanup_pending(ticket.request_id)
     assert list(children) == [ticket.request_id]
     if case in ("worker_denied", "lost", "tampered", *_FINAL_FAULTS):
         approval.assert_not_called()
     else:
-        approval.assert_called_once_with("ai", "fixture_marker", {"step": "mark"})
-    assert marker.effects == (["mark"] if case in ("approved", "replay") else [])
+        approval.assert_called_once_with("ai", "fixture_marker", {"step": step})
+    assert marker.effects == ([step] if case in ("approved", "flag", "replay") else [])
     assert outcome.completed == len(marker.effects) and outcome.uncertain == 0
-    if case == "approved":
+    if case in ("approved", "flag"):
         assert (reply, outcome.status, outcome.reason) == ("marked", "success", "ok")
     else:
         assert reply is None and outcome.reason == ("deadline" if case == "late" else "denied")
@@ -1913,4 +1932,4 @@ def test_invalid_mock_plan_is_not_a_proposal(raw):
     from tests._marker_plan import Plan, ToolPermissionDenied
 
     with pytest.raises(ToolPermissionDenied, match="^Invalid fixture plan$"):
-        Plan.parse(raw, "fixture", b"host")
+        Plan.parse(raw, "fixture", b"host", 1, 15)

@@ -7,20 +7,24 @@ FRAME = Struct("!cBB16s8s16s4sH4sH")
 LOCAL = bytes((127, 0, 0, 1))
 
 
-def frame(marker, *, request=b"R" * 16, call=b"C" * 8):
-    return FRAME.pack(marker, 2, 1, request, call, b"N" * 16, LOCAL, 40001, LOCAL, 40002)
+def frame(marker, *, request=b"R" * 16, call=b"C" * 8, operation=1):
+    return FRAME.pack(marker, 2, operation, request, call, b"N" * 16, LOCAL, 40001, LOCAL, 40002)
 
 
 # Only the native pipe fixture appends this fixed-width mock response.
 PLAN = b'{"version":1,"steps":[{"tool":"fixture_marker","arguments":{"step":"mark"}}]}'
+PLANS = {1: PLAN, 2: PLAN.replace(b'"mark"', b'"flag"')}
 
 
 class Peer:
     """One prevalidated synthetic binding. Consume each transition before output."""
 
-    def __init__(self, *, host, request=b"R" * 16, call=b"C" * 8):
+    def __init__(self, *, host, request=b"R" * 16, call=b"C" * 8, operation=1):
+        if type(operation) is not int or operation not in PLANS:
+            raise ValueError("Unknown mock operation")
+        self.operation = operation
         self.identity = request + call
-        self.record = lambda marker: frame(marker, request=request, call=call)
+        self.record = lambda marker: frame(marker, request=request, call=call, operation=operation)
         self.steps = [(b"?", b"+"), (b"!", b">"), (b"=", None)] if host else [
             (b"+", b"!"), (b">", b"=")]
         self.grants = self.writes = 0
@@ -58,10 +62,10 @@ def _pipe_worker():
     import sys
 
     reader, writer = sys.stdin.buffer, sys.stdout.buffer
-    identity = reader.read(24)
-    if len(identity) != 24:
+    identity = reader.read(25)
+    if len(identity) != 25 or identity[24] not in PLANS:
         return 2
-    peer = Peer(host=False, request=identity[:16], call=identity[16:])
+    peer = Peer(host=False, request=identity[:16], call=identity[16:24], operation=identity[24])
     writer.write(peer.record(b"?"))
     writer.flush()
     for _ in range(2):
@@ -71,7 +75,7 @@ def _pipe_worker():
         reply = peer.receive(data)
         if reply is None:
             return 2
-        writer.write(reply + PLAN if peer.writes else reply)
+        writer.write(reply + PLANS[peer.operation] if peer.writes else reply)
         writer.flush()
     return 0 if peer.writes == 1 and not reader.read(1) else 2
 
