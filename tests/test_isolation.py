@@ -1566,3 +1566,18 @@ def test_connection_selection_cannot_move(command, same_pair, calls):
     from tests._connection_probe import observe_dispatch
 
     assert observe_dispatch(command) == (True, same_pair, calls)
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Owned loopback fixture")
+@pytest.mark.parametrize("command,response,result", [
+    (b"s", "ok", b"o"),
+    (b"s", "redirect", b"r"),
+    (b"s", "lost", b"u"),
+    (b"n", "cancel", b"n"),
+    (b"r", "reconnect", b"n"),
+    (b"d", "duplicate", b"n"),
+])
+def test_sdk_get_on_selected_socket(command, response, result):
+    from tests._connection_probe import observe_dispatch
+
+    assert observe_dispatch(command, response=response) == result
