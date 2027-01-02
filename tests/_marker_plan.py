@@ -13,6 +13,13 @@ from gideon.tools.registry import ToolRegistry
 from tests._grant_model import PLANS, frame
 
 
+def expected_operation(command: str) -> int | None:
+    """Host policy after AI routing. Never extract a partial match or inline consent."""
+    if type(command) is str:
+        return {"demo note": 1, "demo star": 2}.get(command)
+    return None
+
+
 class Marker(Tool):
     name = "fixture_marker"
     description = "Mark this test in memory once"
