@@ -1974,3 +1974,50 @@ def test_invalid_mock_plan_is_not_a_proposal(raw):
 
     with pytest.raises(ToolPermissionDenied, match="^Invalid fixture plan$"):
         Plan.parse(raw, "fixture", b"host", 1, 15)
+
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
+@pytest.mark.parametrize("transcript,code,plan,result", [
+    (b"demo note\nyes\n", 0, "mark", "Memory only: mark once."),
+    (b"demo star\r\nyes\r\n", 0, "flag", "Memory only: flag once."),
+    (b"demo note\nno\n", 1, "mark", "Declined. No effect."),
+    (b"demo star\nyes", 1, "flag", "Declined. No effect."),
+    (b"demo note\nyes extra\n", 1, "mark", "Declined. No effect."),
+    (b"demo note yes\nyes\n", 2, None, "No plan."),
+    (b"demo note or demo star\n", 2, None, "No plan."),
+    (b"private" * 12 + b"\n", 2, None, "No plan."),
+    (b"", 2, None, "No plan."),
+])
+def test_marker_demo_transcript(transcript, code, plan, result):
+    import subprocess
+
+    run = subprocess.run([sys.executable, "-B", "-m", "tests.marker_demo"],
+                         input=transcript, capture_output=True, timeout=30)
+    output = run.stdout.decode("ascii")
+    assert (run.returncode, run.stderr) == (code, b""), output
+    assert result in output and "private" not in output
+    assert output.count("Plan:") == output.count("Confirm within") == int(plan is not None)
+    if plan:
+        assert f"fixture_marker(step={plan})" in output
+    assert output.count("Memory only:") == int(code == 0)
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
+def test_marker_demo_open_pipe_without_confirmation():
+    import subprocess
+
+    with subprocess.Popen([sys.executable, "-B", "-m", "tests.marker_demo"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as child:
+        try:
+            child.stdin.write(b"demo note\n")
+            child.stdin.flush()
+            assert child.wait(timeout=30) == 1
+            output = child.stdout.read()
+            assert b"Confirm within" in output and b"Declined. No effect." in output
+            assert b"Memory only:" not in output and not child.stderr.read()
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
