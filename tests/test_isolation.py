@@ -1631,3 +1631,16 @@ def test_bound_get_final_decision(tick, revoke, after, expected):
     from tests._connection_probe import observe_bound_get
 
     assert observe_bound_get(None, check_ns=tick, revoke=revoke, revoke_after=after) == expected
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Owned loopback fixture")
+@pytest.mark.parametrize("cut,expected", [
+    pytest.param(b"c", b"n", id="cancel-observed-before-write"),
+    pytest.param(b"d", b"n", id="same-tuple-substitution-after-grant"),
+    pytest.param(b"p", b"c", id="partial-write-unknown"),
+    pytest.param(b"l", b"c", id="cancel-queued-after-last-check-unknown"),
+])
+def test_bound_get_after_final_grant(cut, expected):
+    from tests._connection_probe import observe_bound_get
+
+    assert observe_bound_get(None, cut=cut) == expected
