@@ -2485,7 +2485,10 @@ def test_preview_bus_keeps_observed_process_across_listeners_and_retry():
         assert bridge.stop()
 
 
-def test_preview_bus_cannot_bypass_bridge_by_recursive_publish():
+@pytest.mark.parametrize("cross_thread", [False, True])
+def test_preview_bus_cannot_bypass_bridge_by_recursive_publish(cross_thread):
+    from concurrent.futures import ThreadPoolExecutor
+
     from gideon.core.chain_retention import Denied
     from gideon.core.event_ingress import EventIngress, Source
     from gideon.core.ingress_bridge import IngressBridge, Publication
@@ -2500,8 +2503,13 @@ def test_preview_bus_cannot_bypass_bridge_by_recursive_publish():
     def reenter(event):
         seen.append(event.data["process"])
         bus.unsubscribe(signal, reenter)  # Bound the reproduction to one nested call.
-        bus.publish(Event(signal, {"process": "unclaimed.exe"}))
+        nested = Event(signal, {"process": "unclaimed.exe"})
+        if cross_thread:
+            executor.submit(bus.publish, nested).result(timeout=5)
+        else:
+            bus.publish(nested)
 
+    executor = ThreadPoolExecutor(max_workers=1)
     bus.subscribe(signal, reenter)
     bus.subscribe_all(lambda event: seen.append(event.data["process"]))
     try:
@@ -2517,4 +2525,42 @@ def test_preview_bus_cannot_bypass_bridge_by_recursive_publish():
         assert seen == ["first.exe", "next.exe"]
         assert bridge.receipt(source, fresh).publication is Publication.PUBLISHED
     finally:
+        executor.shutdown()
         assert bridge.stop()
+
+
+def test_preview_bus_busy_rejects_independent_publish_without_queueing():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event as Barrier
+
+    from gideon.core.chain_retention import Denied
+    from gideon.core.preview_bus import PreviewEventBus
+
+    bus, other = PreviewEventBus(), PreviewEventBus()
+    entered, release = Barrier(), Barrier()
+    seen = []
+    signal = ProcessSignal.PROCESS_STARTED
+
+    def listener(event):
+        name = event.data["process"]
+        seen.append(name)
+        if name == "held.exe":
+            entered.set()
+            assert release.wait(10)
+
+    bus.subscribe_all(listener)
+    other.subscribe_all(listener)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        active = workers.submit(bus.publish, Event(signal, {"process": "held.exe"}))
+        try:
+            assert entered.wait(5)
+            workers.submit(other.publish, Event(signal, {"process": "other.exe"})).result(5)
+            pending = workers.submit(bus.publish, Event(signal, {"process": "busy.exe"}))
+            with pytest.raises(Denied, match="busy"):
+                pending.result(5)
+            assert not active.done()
+        finally:
+            release.set()
+            active.result(5)
+    bus.publish(Event(signal, {"process": "fresh.exe"}))
+    assert seen == ["held.exe", "other.exe", "fresh.exe"]
