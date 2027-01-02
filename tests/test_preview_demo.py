@@ -676,3 +676,47 @@ def test_batch_demo_failed_candidate_never_reaches_apply(monkeypatch, capsys):
     assert batch_demo.main() == 1
     out, err = capsys.readouterr()
     assert not out and err.strip() == "Не удалось проверить пакет."
+
+
+def test_private_batch_zip(tmp_path, capsys):
+    import os
+    from hashlib import sha256
+    from io import BytesIO
+    from tempfile import TemporaryDirectory
+    from zipfile import ZipFile
+
+    from tests._demo_bundle import BATCH_REVISION, build_batch
+
+    payload = build_batch(Path(__file__).resolve().parents[1])
+    digest = sha256(payload).hexdigest()
+    assert digest == "1875a6304239cb353c3f4e9e94bfc58a4d61edf939520e8d29a2e1313cfbf208"
+    with capsys.disabled():
+        print("Batch archive SHA256", digest, len(payload), flush=True)
+    with TemporaryDirectory(dir=tmp_path) as directory:
+        folder = Path(directory)
+        with ZipFile(BytesIO(payload)) as archive:
+            assert archive.testzip() is None
+            archive.extractall(folder)
+        def contents():
+            return {path.relative_to(folder).as_posix(): path.read_bytes()
+                    for path in folder.rglob("*") if path.is_file()}
+
+        original = contents()
+        manifest = original["MANIFEST.txt"].decode()
+        assert BATCH_REVISION in manifest and len(original) == 12
+        assert manifest.split("SHA-256\n")[1] == "".join(
+            f"{sha256(data).hexdigest()}  {name}\n"
+            for name, data in sorted(original.items()) if name != "MANIFEST.txt")
+        for args, revision in [([], 0), (["--apply"], 1), (["--bad"], None), ([], 0)]:
+            result = subprocess.run(
+                [sys.executable, "-B", "-S", "-m", "gideon.batch_demo", *args],
+                cwd=folder, env={k: v for k, v in os.environ.items()
+                                 if k.upper() == "SYSTEMROOT"},
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=10, encoding="utf-8")
+            if revision is None:
+                assert result.returncode == 2 and not result.stdout and "--bad" not in result.stderr
+            else:
+                assert result.returncode == 0 and not result.stderr
+                assert f"Итог (ревизия {revision})" in result.stdout
+            assert contents() == original
+    assert not folder.exists()

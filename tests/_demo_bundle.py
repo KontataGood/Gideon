@@ -233,3 +233,39 @@ expected_* — исторические ориентиры. Версия сер�
 """.encode()
     files["SHA256SUMS.txt"] = _digest(files).encode()
     return _archive(files)
+
+
+BATCH_REVISION = "8d641388ab2cb8aeb487344eacb62ce1ffbc8760"
+BATCH_MODULES = ("gideon/batch_demo.py", "gideon/core/batch_review.py")
+
+
+def build_batch(root: Path) -> bytes:
+    """Reuse the pinned enum and memory-only slices, excluding the old entry point."""
+    with ZipFile(BytesIO(build_demo(root))) as demo:
+        files = {name: demo.read(name) for name in SOURCES if name != "gideon/preview_demo.py"}
+    additions = {name: (root / name).read_text(encoding="utf-8").encode() for name in BATCH_MODULES}
+    pin = "52660f58c38ee31d55bab3351e46074900486553b21720c388baaa673c4ff57a"
+    if sha256(_digest(additions).encode()).hexdigest() != pin:
+        raise ValueError("Unreviewed batch modules")
+    files.update(additions)
+    files["README.txt"] = """Gideon · пакетный импорт · автономная демонстрация
+Распакуйте в пустую папку и откройте терминал в ней. Нужен Python 3.12.
+В Linux можно заменить python на python3. Установка не требуется.
+
+Сравнение без изменения черновика (ревизия 0)
+python -B -S -m gideon.batch_demo
+
+Применение только в памяти (ревизия 1)
+python -B -S -m gideon.batch_demo --apply
+
+К исходному правилу добавляются два выключенных. Совпадение остаётся одно.
+demo.exe — условное имя. Все данные встроены. Никаких действий и сохранения.
+Каждый запуск начинается заново. Для удаления достаточно удалить распакованную
+папку. Это демонстрация. Рабочее приложение и установщик в комплект не входят.
+""".encode()
+    files["MANIFEST.txt"] = (
+        f"Gideon batch preview | sources {BATCH_REVISION}\n"
+        "LF, UTF-8. ingress_bridge: ProcessSignal only. preview_repository: memory only.\n"
+        "SHA-256\n" + _digest(files)
+    ).encode()
+    return _archive(files)
