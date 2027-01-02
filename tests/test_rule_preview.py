@@ -11,7 +11,7 @@ from gideon.core.rule_evaluation import (
     evaluate_preview, evaluate_snapshot,
 )
 from gideon.core.preview_repository import (
-    AddRule, DeleteRule, ImportSet, PreviewRepository, PreviewSnapshot, ReplaceRule, RevisionConflict,
+    AddRule, DeleteRule, PreviewRepository, PreviewSnapshot, ReplaceRule, RevisionConflict,
     SetEnabled, SlotState, StoredPreviews, UnconfirmedWrite,
 )
 from gideon.core.rule_preview import (
@@ -2308,26 +2308,33 @@ def test_preview_batch_import_requires_selected_draft_before_commit():
     repo = PreviewRepository(seed)
     other = PreviewRepository(seed)
     base = repo.snapshot()
-    batch = ImportSet(encode_preview_set((PreviewEntry("z", rule), PreviewEntry("a", rule))))
-    candidate = repo.preview_edit(batch, selected=base)
+    from dataclasses import replace
+    from gideon.core.batch_review import review_import
+
+    batch = encode_preview_set((PreviewEntry("z", rule), PreviewEntry("a", rule)))
+    review = review_import(repo, batch, selected=base)
+    candidate = review.candidate
     event = Event(ProcessSignal.PROCESS_STARTED, {"process": "demo"})
     assert evaluate_preview(candidate, event).matched_ids == ("original",)
     assert [(item.id, item.preview.enabled) for item in decode_preview_set(candidate)] == [
         ("original", True), ("z", False), ("a", False)]
     assert repo.snapshot() is base
     with pytest.raises(RevisionConflict):
-        other.edit_selected(batch, selected=base)
+        review.apply(other)
     assert other.export_current(other.snapshot()) == seed
     with pytest.raises(ValueError):
-        repo.preview_edit(ImportSet(seed), selected=base)
+        review_import(repo, seed, selected=base)
+    with pytest.raises(ValueError):
+        replace(review, candidate=seed).apply(repo)
     assert repo.snapshot() is base
-    applied = repo.edit_selected(batch, selected=base)
+    applied = review.apply(repo)
     assert applied.revision == 1 and repo.export_current(applied) == candidate
     with pytest.raises(RevisionConflict):
-        repo.edit_selected(batch, selected=base)
+        review.apply(repo)
 
 
 def test_batch_review_invalidated_even_if_winner_restores_same_bytes(monkeypatch):
+    from gideon.core.batch_review import review_import
     from gideon.core import preview_repository
 
     seed = encode_preview_set(entries(1))
@@ -2341,5 +2348,5 @@ def test_batch_review_invalidated_even_if_winner_restores_same_bytes(monkeypatch
 
     monkeypatch.setattr(preview_repository, "_disabled_set", interleave)
     with pytest.raises(RevisionConflict):
-        repo.preview_edit(ImportSet(encode_preview_set(entries(2)[1:])), selected=base)
+        review_import(repo, encode_preview_set(entries(2)[1:]), selected=base)
     assert repo.snapshot() == PreviewSnapshot(1, base.entries)
