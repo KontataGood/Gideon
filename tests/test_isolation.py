@@ -1595,3 +1595,16 @@ def test_selected_get_absolute_deadline(response, expected):
     from tests._connection_probe import observe_dispatch
 
     assert observe_dispatch(b"s", response=response) == expected
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Owned loopback fixture")
+@pytest.mark.parametrize("mode", ["before", "blocked", "slow", "cancel"])
+def test_pinned_get_watchdog(mode, capsys):
+    from tests._connection_probe import observe_watchdog
+
+    waited, cleanup, stage = observe_watchdog(mode)
+    if mode != "cancel":
+        assert waited >= 1.0
+    with capsys.disabled():
+        print(f"\nPinned watchdog {mode} wait={waited:.4f} cleanup={cleanup:.4f} {stage}",
+              flush=True)
