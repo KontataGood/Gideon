@@ -27,6 +27,11 @@ def _launch(folder):
     )
 
 
+def _read_final(stream):
+    # Child has exited. One extra byte detects trailing data.
+    return stream.read(model.FRAME.size + len(model.PLAN) + 1)
+
+
 def exchange(folder, host, before_grant, drop):
     uid = isolation.current_request_id()
     deadline = monotonic() + isolation.transport_timeout(8)
@@ -77,12 +82,14 @@ def exchange(folder, host, before_grant, drop):
         while not isolation._wait(child, min(.02, left())):
             pass
         left()
-        result = child.stdout.read(model.FRAME.size + 1)
-        if child.returncode != 0 or result != (host.record(b"=") if allowed else b""):
-            raise RuntimeError("Invalid worker result")
+        result = _read_final(child.stdout)
         left()
-        if allowed and not drop:
-            host.receive(result, clean_exit=True)
+        if (child.returncode == 0 and allowed and not drop
+                and result == host.record(b"=") + model.PLAN):
+            host.receive(result[:model.FRAME.size], clean_exit=True)
+            if host.outcome() == "CONFIRMED":
+                host.confirmed_plan = result[model.FRAME.size:]
+        # Any incomplete or mismatched result leaves a granted peer UNKNOWN.
     finally:
         host.close()
         if not windows or child.attached:
