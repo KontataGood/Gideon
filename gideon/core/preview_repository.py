@@ -44,17 +44,10 @@ class SetEnabled(NamedTuple):
     enabled: bool
 
 
-class ImportSet(NamedTuple):
-    """Append an immutable Gideon v1 batch with all additions disabled."""
-    raw: bytes
-
-
-RuleEdit = AddRule | ReplaceRule | DeleteRule | SetEnabled | ImportSet
+RuleEdit = AddRule | ReplaceRule | DeleteRule | SetEnabled
 
 
 def _edited(entries: tuple[PreviewEntry, ...], edit: RuleEdit) -> bytes:
-    if type(edit) is ImportSet:
-        return encode_preview_set(entries + _disabled_set(edit.raw))
     if type(edit) not in (AddRule, ReplaceRule, DeleteRule, SetEnabled) or type(edit.id) is not str:
         raise ValueError("Invalid preview edit")
     updated = list(entries)
@@ -118,7 +111,13 @@ class PreviewRepository:
 
     def import_set(self, raw: bytes, *, expected_revision: int) -> PreviewSnapshot:
         """Append a complete disabled Gideon v1 set in one revision."""
-        return self.edit(ImportSet(raw), expected_revision=expected_revision)
+        _validate_revision(expected_revision)
+        base = self.snapshot()
+        if base.revision != expected_revision:
+            raise RevisionConflict("Preview revision changed")
+        additions = _disabled_set(raw)
+        combined = encode_preview_set(base.entries + additions)
+        return self.replace(combined, expected_revision=expected_revision)
 
     def preview_edit(self, change: RuleEdit, *, selected: PreviewSnapshot) -> bytes:
         """Return canonical v1 candidate bytes for evaluation without committing."""
