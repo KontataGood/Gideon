@@ -1,5 +1,63 @@
 # Очередь ядра
 
+## Контрольная точка #178–191 · Stage 1 и 2 открыты
+
+База #177. Каждая следующая ветка основана на предыдущем HEAD.
+В таблице успешные итоговые CI и число пройденных в основном профиле.
+Для каждой строки Linux пропустил 24 теста, Windows 14. Отдельно прошли
+ещё 2 и 25 соответственно. Windows проверяет выбранный профиль.
+
+| PR | HEAD | CI | Linux / Windows |
+|---|---|---|---|
+| [#177](https://github.com/KontataGood/Gideon/pull/177) | `4feab29c1a59da2bc716a4f1f3a3b5197ca06f3d` | [53207920528](https://github.com/KontataGood/Gideon/actions/runs/53207920528) | 1129 / 612 |
+| [#178](https://github.com/KontataGood/Gideon/pull/178) | `496f742b6bdd3e578c631b63d028e4819dd3a1ba` | [53220741745](https://github.com/KontataGood/Gideon/actions/runs/53220741745) | 1133 / 616 |
+| [#179](https://github.com/KontataGood/Gideon/pull/179) | `a1d9266602af9cad285716cbd586992bf9b50bfb` | [53221006020](https://github.com/KontataGood/Gideon/actions/runs/53221006020) | 1136 / 619 |
+| [#180](https://github.com/KontataGood/Gideon/pull/180) | `7ef49050d2aa09d415dc8514e10797c2d69fe0b9` | [53221520216](https://github.com/KontataGood/Gideon/actions/runs/53221520216) | 1142 / 625 |
+| [#181](https://github.com/KontataGood/Gideon/pull/181) | `7cede2028b5eea988386ed27a89b177bfb532fbc` | [53221959808](https://github.com/KontataGood/Gideon/actions/runs/53221959808) | 1147 / 630 |
+| [#182](https://github.com/KontataGood/Gideon/pull/182) | `ecbcad4b38fc06b1f948f4ff7b5a248384ba5d68` | [53222370124](https://github.com/KontataGood/Gideon/actions/runs/53222370124) | 1151 / 634 |
+| [#183](https://github.com/KontataGood/Gideon/pull/183) | `27577ae013f9de3e8e593c4313bae4517fcf7d68` | [53222988928](https://github.com/KontataGood/Gideon/actions/runs/53222988928) | 1153 / 636 |
+| [#184](https://github.com/KontataGood/Gideon/pull/184) | `8d641388ab2cb8aeb487344eacb62ce1ffbc8760` | [53223370320](https://github.com/KontataGood/Gideon/actions/runs/53223370320) | 1155 / 638 |
+| [#185](https://github.com/KontataGood/Gideon/pull/185) | `8ab0536c07dbd29b9916752186c07e206a16f2f5` | [53223908401](https://github.com/KontataGood/Gideon/actions/runs/53223908401) | 1156 / 639 |
+| [#186](https://github.com/KontataGood/Gideon/pull/186) | `dd212610e553c9820da3dcf8889b13afb8f4d23c` | [53224231755](https://github.com/KontataGood/Gideon/actions/runs/53224231755) | 1159 / 642 |
+| [#187](https://github.com/KontataGood/Gideon/pull/187) | `55c17a0080ac304ec5e0808a8d0cc3b339c3bb34` | [53224656249](https://github.com/KontataGood/Gideon/actions/runs/53224656249) | 1161 / 644 |
+| [#188](https://github.com/KontataGood/Gideon/pull/188) | `f8d1213821acbbf054f85804579643e549287288` | [53225193596](https://github.com/KontataGood/Gideon/actions/runs/53225193596) | 1163 / 646 |
+| [#189](https://github.com/KontataGood/Gideon/pull/189) | `fb9041df0f8d34ec0ff5af2be4936805c4f57837` | [53225522168](https://github.com/KontataGood/Gideon/actions/runs/53225522168) | 1164 / 647 |
+| [#190](https://github.com/KontataGood/Gideon/pull/190) | `99dd71d064a2ca220d331c98d052473472d03f21` | [53226163129](https://github.com/KontataGood/Gideon/actions/runs/53226163129) | 1165 / 648 |
+| [#191](https://github.com/KontataGood/Gideon/pull/191) | `a9915c284dc67d0cab211f80b2f122a7c0550492` | [53226798645](https://github.com/KontataGood/Gideon/actions/runs/53226798645) | 1167 / 650 |
+
+- Stage 1 (#178–182). На собственном loopback проверены смена соединения,
+  потеря непрерывности наблюдения, один GET через тестовый BaseTransport,
+  отмена, срок и завершение зависшего процесса. Время #182 отсчитывается
+  после подготовки SDK. Для сквозной проверки через Gideon.submit нужен
+  согласованный протокол подтверждения сокета внутри защищённого worker,
+  включая бюджет от приёма. Реальный Ollama в strict не допущен.
+- Stage 2 (#183–188). Отключённый импорт, сравнение, явное подтверждение,
+  отмена и проверка восстановления в памяти. #189–191 изолируют данные
+  слушателей и отклоняют пересекающиеся публикации на одной PreviewEventBus.
+  Отложенные предложения должен вести хост с исходными квитанциями.
+  Проверка test_preview_deferred_cycle_stays_in_original_window связывает
+  два корня A → B → A, общий срок каждого корня, повтор и UNKNOWN.
+  Долговечных ID Autom Task, межсеансовой гарантии, допуска хранилища,
+  подтверждённого формата миграции и рабочего планировщика пока нет.
+
+### Следующий операторский шаг
+
+Сначала сверить SHA-256 исходного ZIP Workflow #188
+`f5d13054051467fa50651d2d20dd2f9cd787f2c01d2fc38ef6cc9bc5b5da2c9b`
+(29 494 байта, исходники `8c70983654471079a253d04e018d430dc84ca384`).
+При совпадении распаковать в пустой каталог. Из него на Python 3.12
+выполнить `python -B -S -m gideon.rule_workflow --apply`.
+Ожидаются ревизии 0–4, original → first → original и подтверждение
+восстановления. Без --apply выбор отменяется. Пакет не содержит #189–191.
+
+Отдельный диагностический ZIP #177 для Windows, SHA-256
+`0303730d8eabddde626a883864f39c652b8bb1a2c507321744d25129bf2d7f3f`.
+После сверки распаковать отдельно и выполнить `py -3.12 -I -S -B run_owner.py --owner`.
+Не запускать сервер специально. Достаточно итогового JSON.
+Даже consistent_samples не доказывает подлинность или отсутствие исходящего
+трафика. Для новой пробы нужны независимое подтверждение изоляции, проверка
+модели и получателя и отдельное согласие. При несовпадении хеша не запускать.
+
 ## Stage 2 · Несколько флагов в одной ревизии
 
 В исходниках gideon.core.toggle_review вызов
