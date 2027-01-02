@@ -1484,16 +1484,17 @@ def test_offline_pilot_incomplete_reply(done, reason, content):
 
 
 @pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
-@pytest.mark.parametrize("case", ["same", "replaced", "offline_unknown", "expired"])
+@pytest.mark.parametrize("case", ["same", "replaced", "offline_unknown", "expired",
+                                  "monitor_restart", "monitor_gap", "monitor_unknown"])
 def test_offline_pilot_guarded_dispatch(tracked, case):
     from gideon.ai._offline_ollama import MOCK_BODY, MOCK_ENDPOINT
     from gideon.ai.offline_admission import ProbeAdmission
     from tests.test_transport_shutdown import _mock_peer_profile, _transfer_host
 
     state, approve, _, _ = _transfer_host(MOCK_ENDPOINT, MOCK_BODY, verify_peer=True)
-    peer, call = object(), object()
+    peer, call, observer = object(), object(), object()
     state.now = 10
-    state.observe(peer, _mock_peer_profile())
+    state.observe(peer, _mock_peer_profile(), observer=observer, lost_events=0)
     approve(call, True)
     probe = ProbeAdmission(state.bind(call), MOCK_ENDPOINT, "fixture", "a" * 64, MOCK_BODY)
 
@@ -1503,7 +1504,10 @@ def test_offline_pilot_guarded_dispatch(tracked, case):
         evidence = _mock_peer_profile()
         if case == "offline_unknown":
             evidence["egress_blocked"] = None
-        state.observe(object() if case == "replaced" else peer, evidence)
+        if case == "monitor_gap":
+            state.observe(peer, evidence, observer=observer, lost_events=1)
+        current = {"monitor_restart": object(), "monitor_unknown": None}.get(case, observer)
+        state.observe(object() if case == "replaced" else peer, evidence, observer=current, lost_events=0)
         return probe.consume()
 
     gate = Mock(side_effect=refresh)
