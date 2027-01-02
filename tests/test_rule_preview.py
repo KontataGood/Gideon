@@ -2350,3 +2350,48 @@ def test_batch_review_invalidated_even_if_winner_restores_same_bytes(monkeypatch
     with pytest.raises(RevisionConflict):
         review_import(repo, encode_preview_set(entries(2)[1:]), selected=base)
     assert repo.snapshot() == PreviewSnapshot(1, base.entries)
+
+
+def test_undo_reviewed_batch_restores_order_and_flags_once():
+    from gideon.core.batch_review import review_import
+    from gideon.core.batch_undo import apply_with_undo
+
+    seed = encode_preview_set((
+        PreviewEntry("z", ProcessStartedPreview("Keep", "demo.exe", True)),
+        PreviewEntry("a", ProcessStartedPreview("Also keep", "other.exe", False)),
+    ))
+    repo = PreviewRepository(seed)
+    review = review_import(repo, encode_preview_set(entries(2)), selected=repo.snapshot())
+    applied = apply_with_undo(repo, review)
+    assert applied.snapshot.revision == 1 and len(applied.snapshot.entries) == 4
+    restored = applied.undo()
+    assert restored.revision == 2 and repo.export_current(restored) == seed
+    with pytest.raises(RevisionConflict):
+        applied.undo()
+    with pytest.raises(RevisionConflict):
+        review.apply(repo)
+    assert repo.snapshot() is restored
+
+
+@pytest.mark.parametrize("during_cas", [False, True])
+def test_batch_undo_never_replaces_a_later_edit(monkeypatch, during_cas):
+    from gideon.core.batch_review import review_import
+    from gideon.core.batch_undo import apply_with_undo
+
+    repo = PreviewRepository(encode_preview_set(entries(1)))
+    incoming = encode_preview_set(entries(3)[1:])
+    applied = apply_with_undo(repo, review_import(repo, incoming, selected=repo.snapshot()))
+    commit = repo.replace
+    winner = encode_preview_set(entries(4))
+
+    def interleave(raw, *, expected_revision):
+        commit(winner, expected_revision=1)
+        return commit(raw, expected_revision=expected_revision)
+
+    if during_cas:
+        monkeypatch.setattr(repo, "replace", interleave)
+    else:
+        commit(winner, expected_revision=1)
+    with pytest.raises(RevisionConflict):
+        applied.undo()
+    assert repo.snapshot() == PreviewSnapshot(2, entries(4))
