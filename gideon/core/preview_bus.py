@@ -1,6 +1,6 @@
 """Dedicated, opt-in bus for flat synthetic IngressBridge signals only."""
 
-from threading import local
+from threading import Lock
 
 from gideon.core.chain_retention import Denied
 from gideon.core.event import Event
@@ -13,16 +13,19 @@ class PreviewEventBus(EventBus):
 
     def __init__(self):
         super().__init__()
-        self._dispatch = local()
+        self._gate = Lock()
+        self._active = False
 
     def publish(self, event: Event):
-        if getattr(self._dispatch, "active", False):
-            raise Denied("busy")
-        self._dispatch.active = True
+        with self._gate:
+            if self._active:
+                raise Denied("busy")
+            self._active = True
         try:
             self._publish_once(event)
         finally:
-            self._dispatch.active = False
+            with self._gate:
+                self._active = False
 
     def _publish_once(self, event: Event):
         if (type(event) is not Event or type(event.type) is not ProcessSignal
