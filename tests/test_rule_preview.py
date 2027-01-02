@@ -2300,3 +2300,53 @@ def test_selected_edit_conflict_preserves_intervening_winner(monkeypatch, phase)
     with pytest.raises(RevisionConflict):
         repo.edit_selected(SetEnabled("item-0", True), selected=base)
     assert repo.snapshot() == PreviewSnapshot(1, entries(2))
+
+
+def test_preview_batch_import_requires_selected_draft_before_commit():
+    rule = ProcessStartedPreview("Example", "demo", True)
+    seed = encode_preview_set((PreviewEntry("original", rule),))
+    repo = PreviewRepository(seed)
+    other = PreviewRepository(seed)
+    base = repo.snapshot()
+    from dataclasses import replace
+    from gideon.core.batch_review import review_import
+
+    batch = encode_preview_set((PreviewEntry("z", rule), PreviewEntry("a", rule)))
+    review = review_import(repo, batch, selected=base)
+    candidate = review.candidate
+    event = Event(ProcessSignal.PROCESS_STARTED, {"process": "demo"})
+    assert evaluate_preview(candidate, event).matched_ids == ("original",)
+    assert [(item.id, item.preview.enabled) for item in decode_preview_set(candidate)] == [
+        ("original", True), ("z", False), ("a", False)]
+    assert repo.snapshot() is base
+    with pytest.raises(RevisionConflict):
+        review.apply(other)
+    assert other.export_current(other.snapshot()) == seed
+    with pytest.raises(ValueError):
+        review_import(repo, seed, selected=base)
+    with pytest.raises(ValueError):
+        replace(review, candidate=seed).apply(repo)
+    assert repo.snapshot() is base
+    applied = review.apply(repo)
+    assert applied.revision == 1 and repo.export_current(applied) == candidate
+    with pytest.raises(RevisionConflict):
+        review.apply(repo)
+
+
+def test_batch_review_invalidated_even_if_winner_restores_same_bytes(monkeypatch):
+    from gideon.core.batch_review import review_import
+    from gideon.core import preview_repository
+
+    seed = encode_preview_set(entries(1))
+    repo = PreviewRepository(seed)
+    base = repo.snapshot()
+    decode = preview_repository._disabled_set
+
+    def interleave(raw):
+        repo.replace(seed, expected_revision=0)
+        return decode(raw)
+
+    monkeypatch.setattr(preview_repository, "_disabled_set", interleave)
+    with pytest.raises(RevisionConflict):
+        review_import(repo, encode_preview_set(entries(2)[1:]), selected=base)
+    assert repo.snapshot() == PreviewSnapshot(1, base.entries)
