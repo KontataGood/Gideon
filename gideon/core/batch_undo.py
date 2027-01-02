@@ -17,7 +17,10 @@ def apply_with_undo(repo: PreviewRepository, review: BatchReview) -> AppliedBatc
     if type(review) is not BatchReview:
         raise ValueError("Invalid batch review")
     previous = repo.export_current(review.selected)
-    applied = review.apply(repo)
+    return _with_undo(repo, previous, review.apply(repo))
+
+
+def _with_undo(repo: PreviewRepository, previous: bytes, applied: PreviewSnapshot) -> AppliedBatch:
 
     def undo() -> PreviewSnapshot:
         if repo.snapshot() is not applied:
