@@ -32,7 +32,13 @@ def _read_final(stream):
     return stream.read(model.FRAME.size + len(model.PLAN) + 1)
 
 
-def exchange(folder, host, before_grant, drop):
+def _seed(identity, command):
+    return identity + command.encode("ascii")
+
+
+def exchange(folder, host, before_grant, drop, *, command):
+    if type(command) is not str or command not in ("demo note", "demo star"):
+        raise ValueError("Invalid fixture command")
     uid = isolation.current_request_id()
     deadline = monotonic() + isolation.transport_timeout(8)
     windows = sys.platform == "win32"
@@ -71,14 +77,17 @@ def exchange(folder, host, before_grant, drop):
         if isolation._wait(child, 0):
             raise RuntimeError("Premature exit")
         operation = host.operation
-        send(host.identity + bytes([operation]))
-        send(host.receive(receive()))
-        commit = receive()
-        allowed = before_grant()
-        left()
-        grant = host.receive(commit, allowed=allowed)
-        if grant is not None:
-            send(grant)
+        send(_seed(host.identity, command))
+        reserve = host.receive(receive())
+        allowed = False
+        if reserve is not None:
+            send(reserve)
+            commit = receive()
+            allowed = before_grant()
+            left()
+            grant = host.receive(commit, allowed=allowed)
+            if grant is not None:
+                send(grant)
         child.stdin.close()
         while not isolation._wait(child, min(.02, left())):
             pass

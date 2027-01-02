@@ -1750,7 +1750,8 @@ def test_queued_native_grant_recovery(tracked, monkeypatch, tmp_path, case, reas
                 clock.return_value = 8  # Expire after worker readiness, before grant.
             return not (first and case == "deny")
 
-        exchange(tmp_path / str(len(calls)), host, decide, first and case == "lost")
+        exchange(tmp_path / str(len(calls)), host, decide, first and case == "lost",
+                 command="demo note")
         if host.outcome() != "CONFIRMED":
             raise isolation.ProviderError("Synthetic transfer unconfirmed")
         return "verified"
@@ -1781,7 +1782,8 @@ _FINAL_FAULTS = ("short", "other_request", "other_call", "wrong_step", "self_app
 @pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
 @pytest.mark.parametrize("case", [
     "approved", "worker_denied", "lost", "declined", "truthy", "tampered",
-    "expired", "revoked", "replay", "swapped", "flag", "call_conflict", "plan_conflict", *_FINAL_FAULTS,
+    "expired", "revoked", "replay", "swapped", "flag", "call_conflict", "plan_conflict",
+    "wrong_offer", *_FINAL_FAULTS,
 ])
 def test_verified_worker_to_one_host_step(tracked, monkeypatch, tmp_path, case):
     from secrets import token_bytes
@@ -1836,8 +1838,12 @@ def test_verified_worker_to_one_host_step(tracked, monkeypatch, tmp_path, case):
     assert app.tools.get_all() == [marker]
     executor = app.tool_executor
     hosts = []
-    step = "flag" if case in ("flag", "replay", "revoked", "expired") else "mark"
-    operation = 2 if step == "flag" else 1
+    command = "demo star" if case in ("flag", "replay", "revoked", "expired") else "demo note"
+    # Independent host policy for the original submission, not the worker's proposal.
+    operation, step = {"demo note": (1, "mark"), "demo star": (2, "flag")}[command]
+    if case == "wrong_offer":
+        # A different valid command reaches the real worker. Its offer must fail before grant.
+        monkeypatch.setattr(_native_grant, "_seed", lambda identity, _: identity + b"demo star")
 
     def chat(**kwargs):
         uid = isolation.current_request_id()
@@ -1847,8 +1853,13 @@ def test_verified_worker_to_one_host_step(tracked, monkeypatch, tmp_path, case):
             assert marker.effects == [step]
             return "marked"
         host = Peer(host=True, request=bytes.fromhex(uid), call=token_bytes(8), operation=operation)
+        if case == "wrong_offer":
+            host.receive = Mock(wraps=host.receive)
         hosts.append(host)
-        exchange(tmp_path / "worker", host, lambda: case != "worker_denied", case == "lost")
+        message = kwargs["messages"][-1]
+        assert message == {"role": "user", "content": command}
+        exchange(tmp_path / "worker", host, lambda: case != "worker_denied", case == "lost",
+                 command=message["content"])
         assert children[uid].poll() == 0 and not isolation.cleanup_pending(uid)
         batch = executor.propose(host, clock)
         if case == "tampered":
@@ -1874,12 +1885,18 @@ def test_verified_worker_to_one_host_step(tracked, monkeypatch, tmp_path, case):
     app.event_bus.subscribe(EventType.TOOL_STARTED, before_effect)
     app.start()
     try:
-        ticket = app.submit("fixture", timeout=8)
+        ticket = app.submit(command, timeout=8)
         reply, outcome = ticket.result(timeout=12)
     finally:
         assert app.stop(timeout=5)
     host, = hosts
     expected = {"worker_denied": "DENIED", "lost": "UNKNOWN"}.get(case, "CONFIRMED")
+    if case == "wrong_offer":
+        expected = "DENIED"
+        assert host.grants == 0 and ai.chat.call_count == 1
+        host.receive.assert_called_once_with(_native_grant.model.frame(
+            b"?", request=bytes.fromhex(ticket.request_id), call=host.identity[16:], operation=2,
+        ))
     if case in _FINAL_FAULTS:
         expected = "UNKNOWN"
         assert ai.chat.call_count == host.grants == 1
@@ -1895,7 +1912,7 @@ def test_verified_worker_to_one_host_step(tracked, monkeypatch, tmp_path, case):
     assert (executor.plan is None) == (expected != "CONFIRMED")
     assert children[ticket.request_id].poll() == 0 and not isolation.cleanup_pending(ticket.request_id)
     assert list(children) == [ticket.request_id]
-    if case in ("worker_denied", "lost", "tampered", *_FINAL_FAULTS):
+    if expected != "CONFIRMED" or case == "tampered":
         approval.assert_not_called()
     else:
         approval.assert_called_once_with("ai", "fixture_marker", {"step": step})
