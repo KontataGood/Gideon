@@ -87,7 +87,7 @@ def _endpoint(control):
 
 
 @contextmanager
-def _session():
+def _session(*, watchdog=False):
     ctx = get_context("spawn")
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind((_LOCAL, 0))
@@ -102,7 +102,10 @@ def _session():
                 conn, _ = listener.accept()
                 with conn:
                     expected = _endpoint(parent), _endpoint(parent)
-                    yield conn, expected, listener, parent
+                    yield conn, expected, listener, parent, child
+                if watchdog:
+                    assert child.exitcode is not None
+                    return  # Watchdog fixture already reaped the client.
                 parent.send_bytes(b"x")
                 child.join(5)
                 if child.exitcode != 0:
@@ -178,13 +181,13 @@ def consistent(conn, expected, check):
 
 @contextmanager
 def owned_pair():
-    with _session() as (conn, expected, _, _):
+    with _session() as (conn, expected, _, _, _):
         yield conn, expected
 
 
 def observe_dispatch(command, *, response=None):
     """Interpose a deterministic barrier after the original owner check."""
-    with _session() as (conn, expected, listener, parent), ExitStack() as stack:
+    with _session() as (conn, expected, listener, parent, _), ExitStack() as stack:
         first = stack.enter_context(owner_check(conn))
         if not consistent(conn, expected, first):
             raise RuntimeError("Initial observation failed")
@@ -275,11 +278,22 @@ def _sdk_get(port, current, attempt, decision, control, deadline):
                 raise AssertionError("Unexpected SDK request")
 
             def write(sock):
+                if decision in (b"b", b"w"):
+                    control.send_bytes(b"a")
+                    assert _byte(control) == b"g"
+                    sock.setblocking(True)
+                    if decision == b"w":
+                        sock.sendall(_wire(port))
+                    # Deliberately uncooperative. Only the parent owns the deadline.
+                    for marker, expected in zip(b"pqr", b"HTT"):
+                        control.send_bytes(bytes([marker]))
+                        assert sock.recv(1) == bytes([expected])
+                    raise AssertionError("Unexpected extra data")
                 sock.settimeout(min(5, remaining()))
                 written.append(True)  # From here even partial writes are uncertain.
                 sock.sendall(_wire(port))
 
-            attempt(current, decision in (b"y", b"e", b"v"), write)
+            attempt(current, decision in (b"y", b"e", b"v", b"b", b"w"), write)
             if not written:
                 raise Denied
             # Exact fixture frames only. No unbounded buffered HTTP reads.
@@ -358,3 +372,67 @@ def _exchange(conn, listener, control, command, response):
     assert conn.recv(1) == b""  # EOF after exactly one GET or zero bytes
     assert not select.select([listener], [], [], 0)[0]
     return result
+
+
+
+def observe_watchdog(mode):
+    """Real parent clock, SDK and pinned socket ready before timed admission."""
+    from subprocess import TimeoutExpired
+    from types import SimpleNamespace
+
+    from gideon.ai.isolation import _finish
+
+    with _session(watchdog=True) as (conn, pair, listener, control, child), owner_check(conn) as check:
+        assert consistent(conn, pair, check)
+        control.send_bytes(b"h")
+        control.send_bytes(b"s")
+        assert (_endpoint(control), _endpoint(control)) == pair
+        assert consistent(conn, pair, check)
+        control.send_bytes(b"b" if mode == "before" else b"w")
+        assert _byte(control) == b"a"
+        assert consistent(conn, pair, check)
+        start = monotonic()
+        deadline = start + 1.0
+        control.send_bytes(b"g")
+
+        def marker(value):
+            assert control.poll(max(0, deadline - monotonic()))
+            assert control.recv_bytes(1) == value
+
+        marker(b"p")
+        if mode != "before":
+            wire = _wire(listener.getsockname()[1])
+            while wire:
+                conn.settimeout(max(0, deadline - monotonic()))
+                part = conn.recv(len(wire))
+                assert part and wire.startswith(part)
+                wire = wire[len(part):]
+        if mode == "slow":
+            for offset, data, ack in ((.2, b"H", b"q"), (.4, b"T", b"r")):
+                assert not control.poll(max(0, start + offset - monotonic()))
+                conn.sendall(data)
+                marker(ack)
+        if mode != "cancel":
+            while monotonic() < deadline:
+                assert not control.poll(max(0, deadline - monotonic()))
+
+        def wait(timeout):
+            child.join(timeout)
+            if child.exitcode is None:
+                raise TimeoutExpired("fixture", timeout)
+
+        assert child.is_alive()
+        stop = monotonic()
+        stage = _finish(SimpleNamespace(
+            poll=lambda: child.exitcode, wait=wait,
+            terminate=child.terminate, kill=child.kill,
+        ))
+        elapsed = monotonic() - stop
+        assert stage in ("terminate", "kill") and child.exitcode is not None
+        conn.settimeout(3)
+        try:
+            assert conn.recv(1) == b""
+        except ConnectionResetError:
+            pass  # Abrupt process exit can reset TCP.
+        assert not select.select([listener], [], [], 0)[0]
+        return stop - start, elapsed, stage
