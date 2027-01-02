@@ -1715,3 +1715,60 @@ def test_grant_stream_exchange(fault, status, outcome):
     from tests._grant_stream import exchange
 
     assert exchange(fault) == (status, outcome)
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
+@pytest.mark.parametrize("case,reason,state", [
+    ("deny", "provider_failure", "DENIED"),
+    ("deadline", "deadline", "DENIED"),
+    ("lost", "provider_failure", "UNKNOWN"),
+])
+def test_queued_native_grant_recovery(tracked, monkeypatch, tmp_path, case, reason, state):
+    from secrets import token_bytes
+
+    from gideon.core import assistant
+    from tests._grant_model import Peer
+    from tests._native_grant import exchange
+
+    make, children, _ = tracked
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(assistant, "RequestQueue", lambda **kw: make(clock=clock, **kw))
+    app, chat, _ = _offline_host(monkeypatch, hold=False)
+    calls = []
+
+    def dispatch(**_):
+        first = not calls
+        uid = isolation.current_request_id()
+        host = Peer(host=True, request=bytes.fromhex(uid), call=token_bytes(8))
+        calls.append((uid, host))
+        if first and case == "deadline":
+            clock.return_value = 3  # Three seconds of the admitted eight already spent.
+            assert isolation.transport_timeout(8) == 5
+
+        def decide():
+            if first and case == "deadline":
+                clock.return_value = 8  # Expire after worker readiness, before grant.
+            return not (first and case == "deny")
+
+        exchange(tmp_path / str(len(calls)), host, decide, first and case == "lost")
+        if host.outcome() != "CONFIRMED":
+            raise isolation.ProviderError("Synthetic transfer unconfirmed")
+        return "verified"
+
+    chat.side_effect = dispatch
+    app.start()
+    try:
+        for index, expected in enumerate(((None, reason), ("verified", "ok"))):
+            ticket = app.submit("fixture", timeout=8)
+            reply, outcome = ticket.result(timeout=12)
+            assert (reply, outcome.reason) == expected
+            assert len(calls) == chat.call_count == index + 1
+            uid, host = calls[index]
+            assert uid == ticket.request_id and not isolation.cleanup_pending(uid)
+            assert host.outcome() == ("CONFIRMED" if index else state)
+            assert host.grants == int(index == 1 or case == "lost")
+            child = children[uid]
+            assert child.poll() is not None and child.stdin.closed and child.stdout.closed
+        assert len(children) == 2 and len({item.identity for _, item in calls}) == 2
+    finally:
+        assert app.stop(timeout=5)
