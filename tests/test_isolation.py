@@ -2061,3 +2061,49 @@ def test_private_marker_bundle(tmp_path):
         assert (run.returncode, run.stderr) == (code, b""), run.stdout
         assert expected in run.stdout and run.stdout.count(b"Memory only:") == int(code == 0)
         assert not list(scratch.iterdir()) and snapshot() == before
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native marker profile")
+def test_marker_preflight_before_platform(tmp_path, monkeypatch):
+    import json
+    from gideon.ai.factory import AIFactory, MarkerUnavailable
+    from gideon.config.manager import ConfigManager
+    from gideon.core import assistant
+
+    platform = Mock(side_effect=AssertionError("Platform reached during marker preflight"))
+    monkeypatch.setattr(assistant.PlatformFactory, "create", platform)
+    path = tmp_path / "fixture.json"
+    section = {"provider": "synthetic", "model": "marker", "strict_shutdown": True}
+
+    def config(**changes):
+        path.write_text(json.dumps({"ai": {**section, **changes}}), encoding="utf-8")
+        return ConfigManager(path)
+
+    with pytest.raises(MarkerUnavailable):
+        assistant.Gideon(config=config(), queued=True)
+    with pytest.raises(MarkerUnavailable):
+        AIFactory.create_client("synthetic", "marker", queued=True, strict_shutdown=True)
+
+    for settings, queued, injected in (
+        ({}, False, None), ({}, True, object()), ({"strict_shutdown": False}, True, object()),
+        ({"strict_shutdown": False}, True, None), ({"strict_shutdown": 1}, True, None),
+        ({"api_key": "fixture"}, True, None), ({"api_key": None}, True, None),
+        ({"provider": "Synthetic"}, True, None), ({"model": " marker "}, True, None),
+    ):
+        with pytest.raises(ValueError) as error:
+            assistant.Gideon(config=config(**settings), queued=queued, ai=injected)
+        assert not isinstance(error.value, MarkerUnavailable)
+    with pytest.raises(ValueError, match="Unsupported synthetic"):
+        assistant.Gideon(config={"ai.provider": "synthetic"}, ai=object())
+    platform.assert_not_called()
+
+
+@pytest.mark.parametrize("queued,strict,key", [
+    (True, False, None), (False, True, None), (1, True, None),
+    (True, 1, None), (True, True, ""), (True, True, "fixture"),
+])
+def test_marker_factory_rejects_inexact_profile(queued, strict, key):
+    from gideon.ai.factory import AIFactory
+
+    with pytest.raises(ValueError, match="Invalid synthetic marker profile"):
+        AIFactory.create_client("synthetic", "marker", key, queued=queued, strict_shutdown=strict)

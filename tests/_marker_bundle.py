@@ -74,6 +74,12 @@ Linux     python3.12 -I -S -B run_demo.py
 def build():
     root = Path(__file__).resolve().parents[1]
     files = {name: (root / name).read_bytes().replace(b"\r\n", b"\n") for name in SOURCES}
+    # Reconstruct the exact #205 source for the historical ZIP only. Its factory
+    # is a non-executable stub. Reject any drift against the original archive below.
+    source = "gideon/core/assistant.py"
+    files[source] = files[source].replace(
+        b"        AIFactory.preflight(self.config, section, provider, model, queued, strict, ai)\n", b"", 1
+    )
     for module, symbol in SHELLS.items():
         body = "pass" if module.startswith("tools/") else 'raise RuntimeError("Disabled")'
         files[f"gideon/{module}.py"] = (
@@ -100,4 +106,7 @@ def build():
             info.create_system = 3
             info.external_attr = 0o100644 << 16
             archive.writestr(info, data)
-    return out.getvalue()
+    raw = out.getvalue()
+    if sha256(raw).hexdigest() != "80d861a867f114db9afc83e062871c2f8fc413dd20a43e4db68f1dfc1eae6102":
+        raise ValueError("Unexpected #205 bundle sources")
+    return raw
