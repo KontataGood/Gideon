@@ -1,5 +1,8 @@
 """Dedicated, opt-in bus for flat synthetic IngressBridge signals only."""
 
+from threading import local
+
+from gideon.core.chain_retention import Denied
 from gideon.core.event import Event
 from gideon.core.event_bus import EventBus
 from gideon.core.ingress_bridge import ProcessSignal
@@ -8,7 +11,20 @@ from gideon.core.ingress_bridge import ProcessSignal
 class PreviewEventBus(EventBus):
     """One independent event per listener. No application subscriptions."""
 
+    def __init__(self):
+        super().__init__()
+        self._dispatch = local()
+
     def publish(self, event: Event):
+        if getattr(self._dispatch, "active", False):
+            raise Denied("busy")
+        self._dispatch.active = True
+        try:
+            self._publish_once(event)
+        finally:
+            self._dispatch.active = False
+
+    def _publish_once(self, event: Event):
         if (type(event) is not Event or type(event.type) is not ProcessSignal
                 or type(event.data) is not dict or len(event.data) != 1):
             raise ValueError("Invalid preview event")
