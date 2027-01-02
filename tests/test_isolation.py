@@ -1608,3 +1608,11 @@ def test_pinned_get_watchdog(mode, capsys):
     with capsys.disabled():
         print(f"\nPinned watchdog {mode} wait={waited:.4f} cleanup={cleanup:.4f} {stage}",
               flush=True)
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Owned loopback fixture")
+@pytest.mark.parametrize("fault", [None, "operation", "request", "instance", "peer", "short"])
+def test_worker_requires_bound_get_grant(fault):
+    from tests._connection_probe import observe_bound_get
+
+    assert observe_bound_get(fault) == (b"n" if fault else b"o")
