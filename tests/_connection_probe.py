@@ -71,13 +71,14 @@ def _client(port, control, request):
         attempt = _attempt(original, observed)
         command = _byte(control)
         if request is not None:
-            if command != b"g":
+            if command not in (b"g", b"j"):
                 raise ValueError("Missing binding request")
             binding = _binding(request, token_bytes(16), observed)
             control.send_bytes(b"?" + binding)
             grant = _read_binding(control)
             decision = b"y" if grant == b"+" + binding else b"n"
-            _sdk_get(port, original, attempt, decision, control, deadline, binding=binding)
+            _sdk_get(port, original, attempt, decision, control, deadline,
+                     binding=binding, barriers=command == b"j")
             return
         http = command == b"h"
         if http:
@@ -253,7 +254,7 @@ _OK = b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n" + _BODY
 _REDIRECT = b"HTTP/1.1 307 Redirect\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n"
 
 
-def _sdk_get(port, current, attempt, decision, control, deadline, *, binding=None):
+def _sdk_get(port, current, attempt, decision, control, deadline, *, binding=None, barriers=False):
     # Spawned test client only. All deliberate connections already exist.
     blocked = []
 
@@ -317,15 +318,38 @@ def _sdk_get(port, current, attempt, decision, control, deadline, *, binding=Non
                         control.send_bytes(bytes([marker]))
                         assert sock.recv(1) == bytes([expected])
                     raise AssertionError("Unexpected extra data")
+                cut = None
                 if binding is not None:
                     control.send_bytes(b"!" + binding)
                     if _read_binding(control) != b">" + binding:
                         raise Denied
+                    if barriers:
+                        control.send_bytes(b"a")  # Final grant received.
+                        cut = _byte(control)
+                        if cut == b"c":
+                            raise Cancelled
+                        if cut not in (b"d", b"p", b"l"):
+                            raise Denied
+                with ExitStack() as resources:
+                    if cut == b"d":
+                        sock = resources.enter_context(sock.dup())
+                        assert (sock.getpeername(), sock.getsockname()) == pair
                     if sock is not current or (sock.getpeername(), sock.getsockname()) != pair:
                         raise Denied
-                sock.settimeout(min(5, remaining()))
-                written.append(True)  # From here even partial writes are uncertain.
-                sock.sendall(_wire(port))
+                    sock.settimeout(min(5, remaining()))
+                    if cut == b"l":
+                        # Pause after the last poll. Leave cancellation queued.
+                        control.send_bytes(b"w")
+                        assert control.poll(5)
+                    written.append(True)  # Even a partial write is uncertain.
+                    wire = _wire(port)
+                    if cut == b"p":
+                        sock.sendall(wire[:1])
+                        control.send_bytes(b"w")
+                        assert control.poll(5)
+                        remaining()  # Cancellation stops the unsent suffix.
+                        wire = wire[1:]
+                    sock.sendall(wire)
 
             attempt(current, decision in (b"y", b"e", b"v", b"b", b"w"), write)
             if not written:
@@ -366,19 +390,27 @@ def _sdk_get(port, current, attempt, decision, control, deadline, *, binding=Non
         assert error.status_code == 307
         result = b"r"
     assert len(calls) == 1 and not blocked
+    if barriers:
+        replay = []
+        attempt(current, True, replay.append)
+        assert not replay
     current.shutdown(socket.SHUT_WR)
     control.send_bytes(result)
     _byte(control)
 
 
+def _expect_get(conn, listener):
+    remaining = _wire(listener.getsockname()[1])
+    while remaining:
+        part = conn.recv(len(remaining))
+        assert part and remaining.startswith(part)
+        remaining = remaining[len(part):]
+
+
 def _exchange(conn, listener, control, command, response):
     conn.settimeout(10)
     if command == b"s" and response != "expired":
-        remaining = _wire(listener.getsockname()[1])
-        while remaining:
-            part = conn.recv(len(remaining))
-            assert part and remaining.startswith(part)
-            remaining = remaining[len(part):]
+        _expect_get(conn, listener)
         if response == "revoke_after":
             # The whole GET has arrived. There is no response to confirm execution.
             control.send_bytes(b"c")
@@ -405,8 +437,13 @@ def _exchange(conn, listener, control, command, response):
             else:
                 assert response == "lost"
             conn.shutdown(socket.SHUT_WR)
+    return _finish_exchange(conn, listener, control)
+
+
+def _finish_exchange(conn, listener, control):
     result = _byte(control)
-    assert conn.recv(1) == b""  # EOF after exactly one GET or zero bytes
+    conn.settimeout(5)
+    assert conn.recv(1) == b""  # No extra bytes after the expected prefix.
     assert not select.select([listener], [], [], 0)[0]
     return result
 
@@ -476,11 +513,11 @@ def observe_watchdog(mode):
 
 
 
-def observe_bound_get(fault, *, check_ns=100, revoke=False, revoke_after=False):
+def observe_bound_get(fault, *, check_ns=100, revoke=False, revoke_after=False, cut=None):
     """Single-use grant on the private pipe, with optional post-check corruption."""
     request = token_bytes(16)
     with _session(request=request) as (conn, pair, listener, control, _), owner_check(conn) as check:
-        control.send_bytes(b"g")
+        control.send_bytes(b"g" if cut is None else b"j")
         offer = _read_binding(control)
         if len(offer) != _BINDING.size + 1:
             raise ValueError("Wrong offer size")
@@ -507,5 +544,21 @@ def observe_bound_get(fault, *, check_ns=100, revoke=False, revoke_after=False):
                     and issued_ns <= check_ns < issued_ns + ttl_ns
                     and consistent(conn, pair, check))
         control.send_bytes((b">" if approved else b"-") + binding)
+        if cut is not None:
+            assert approved and _byte(control) == b"a"
+            assert consistent(conn, pair, check)
+            control.send_bytes(cut)
+            if cut in (b"l", b"p"):
+                assert _byte(control) == b"w"
+                conn.settimeout(5)
+                if cut == b"p":
+                    assert conn.recv(1) == b"G"
+                else:
+                    assert consistent(conn, pair, check)  # No byte yet.
+                control.send_bytes(b"c")
+                if cut == b"l":
+                    conn.settimeout(5)
+                    _expect_get(conn, listener)
+            return _finish_exchange(conn, listener, control)
         response = "revoke_after" if revoke_after else "ok"
         return _exchange(conn, listener, control, b"s" if approved else b"n", response)
