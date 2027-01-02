@@ -3,21 +3,70 @@ import os
 import socket
 import struct
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from multiprocessing import get_context
 
 _LOCAL = "127.0.0.1"
 
 
+def _attempt(original, observed):
+    # Sequential test client. Consume even a denied attempt before invoking the spy.
+    used = False
+
+    def once(current, owner_ok, spy):
+        nonlocal used
+        if used:
+            return
+        used = True
+        if current is original and owner_ok is True:
+            pair = current.getpeername(), current.getsockname()
+            if pair == observed:
+                spy(current)
+
+    return once
+
+
+def _byte(control):
+    if not control.poll(12):
+        raise TimeoutError
+    return control.recv_bytes(1)
+
+
 def _client(port, control):
-    with control, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
-        client.settimeout(5)
-        client.connect((_LOCAL, port))
-        # Report the client's reverse tuple only through the inherited control pipe.
-        for address, number in (client.getpeername(), client.getsockname()):
-            control.send_bytes(struct.pack("!4sH", socket.inet_aton(address), number))
-        if control.poll(12):
-            control.recv_bytes(1)
+    with control, ExitStack() as stack:
+        def connect():
+            client = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+            client.settimeout(5)
+            client.connect((_LOCAL, port))
+            return client
+
+        def announce(client):
+            pair = client.getpeername(), client.getsockname()
+            for address, number in pair:
+                control.send_bytes(struct.pack("!4sH", socket.inet_aton(address), number))
+            return pair
+
+        original = connect()
+        attempt = _attempt(original, announce(original))
+        command = _byte(control)
+        if command == b"x":
+            return
+        if command == b"r":
+            original.close()
+            current = connect()
+        elif command == b"d":
+            current = stack.enter_context(original.dup())
+        elif command in (b"s", b"n"):
+            current = original
+        else:
+            raise ValueError
+        announce(current)
+        owner_ok = _byte(control) == b"y"
+        calls = []
+        attempt(current, owner_ok, calls.append)
+        attempt(original, True, calls.append)  # Cannot revive a consumed selection.
+        control.send_bytes(bytes([len(calls)]))
+        _byte(control)
 
 
 def _endpoint(control):
@@ -28,7 +77,7 @@ def _endpoint(control):
 
 
 @contextmanager
-def owned_pair():
+def _session():
     ctx = get_context("spawn")
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind((_LOCAL, 0))
@@ -43,7 +92,7 @@ def owned_pair():
                 conn, _ = listener.accept()
                 with conn:
                     expected = _endpoint(parent), _endpoint(parent)
-                    yield conn, expected
+                    yield conn, expected, listener, parent
                 parent.send_bytes(b"x")
                 child.join(5)
                 if child.exitcode != 0:
@@ -115,3 +164,32 @@ def consistent(conn, expected, check):
         return True
     except (OSError, ValueError, struct.error):
         return False
+
+
+@contextmanager
+def owned_pair():
+    with _session() as (conn, expected, _, _):
+        yield conn, expected
+
+
+def observe_dispatch(command):
+    """Interpose a deterministic barrier after the original owner check."""
+    with _session() as (conn, expected, listener, parent), ExitStack() as stack:
+        first = stack.enter_context(owner_check(conn))
+        if not consistent(conn, expected, first):
+            raise RuntimeError("Initial observation failed")
+        parent.send_bytes(command)
+        current = conn
+        if command == b"r":
+            replacement, _ = listener.accept()
+            current = stack.enter_context(replacement)
+        pair = _endpoint(parent), _endpoint(parent)
+        check = stack.enter_context(owner_check(current))
+        # Even a valid new connection to the same owner cannot inherit the grant.
+        if not consistent(current, pair, check):
+            raise RuntimeError("Second observation failed")
+        parent.send_bytes(b"n" if command == b"n" else b"y")
+        calls, = _byte(parent)
+        if not consistent(current, pair, check):
+            raise RuntimeError("Unexpected TCP payload or disconnect")
+        return expected[0] == pair[0], expected == pair, calls

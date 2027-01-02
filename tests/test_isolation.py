@@ -1549,3 +1549,16 @@ def test_accepted_connection_rejects_drift(case):
     assert not consistent(conn, pair, check)
     conn.send.assert_not_called()
     conn.sendall.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Owned loopback fixture")
+@pytest.mark.parametrize("command,same_pair,calls", [
+    (b"s", True, 1),   # original client socket
+    (b"r", False, 0),  # reconnect to the same listener after the check
+    (b"n", True, 0),   # final approval unavailable on the original socket
+    (b"d", True, 0),   # duplicated socket with an identical endpoint tuple
+])
+def test_connection_selection_cannot_move(command, same_pair, calls):
+    from tests._connection_probe import observe_dispatch
+
+    assert observe_dispatch(command) == (True, same_pair, calls)
