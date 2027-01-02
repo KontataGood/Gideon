@@ -1774,10 +1774,14 @@ def test_queued_native_grant_recovery(tracked, monkeypatch, tmp_path, case, reas
         assert app.stop(timeout=5)
 
 
+_FINAL_FAULTS = ("short", "other_request", "other_call", "wrong_step", "self_approved",
+                 "noncanonical", "trailing", "late")
+
+
 @pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="Native guard")
 @pytest.mark.parametrize("case", [
     "approved", "worker_denied", "lost", "declined", "truthy", "tampered",
-    "expired", "revoked", "replay", "self_approved", "swapped",
+    "expired", "revoked", "replay", "swapped", *_FINAL_FAULTS,
 ])
 def test_verified_worker_to_one_host_step(tracked, monkeypatch, tmp_path, case):
     from secrets import token_bytes
@@ -1789,7 +1793,33 @@ def test_verified_worker_to_one_host_step(tracked, monkeypatch, tmp_path, case):
     from tests._native_grant import exchange
     from tests.test_assistant import FakeConfig, FakePlatform
 
-    _, children, _ = tracked
+    from tests import _native_grant
+
+    make, children, _ = tracked
+    if case in _FINAL_FAULTS:
+        queue_clock = Mock(return_value=0)
+        monkeypatch.setattr(assistant, "RequestQueue", lambda **kw: make(clock=queue_clock, **kw))
+        read = _native_grant._read_final
+
+        def intercept(stream):
+            wire = read(stream)
+            if case == "late":
+                queue_clock.return_value = 8
+                return wire
+            if case in ("other_request", "other_call"):
+                offset = 3 if case == "other_request" else 19
+                return wire[:offset] + bytes([wire[offset] ^ 1]) + wire[offset + 1:]
+            size = _native_grant.model.FRAME.size
+            header, payload = wire[:size], wire[size:]
+            return header + {
+                "short": payload[:-1],
+                "wrong_step": payload.replace(b'"mark"', b'"skip"'),
+                "self_approved": payload[:-1] + b',"approved":true}',
+                "noncanonical": payload.replace(b':1', b': 1'),
+                "trailing": payload + b'!',
+            }[case]
+
+        monkeypatch.setattr(_native_grant, "_read_final", intercept)
     monkeypatch.setattr(assistant.PlatformFactory, "create", FakePlatform)
     monkeypatch.setattr(assistant, "load_system_prompt", lambda: "Fixture")
     monkeypatch.setattr(assistant, "ToolRegistry", MarkerRegistry)
@@ -1814,10 +1844,7 @@ def test_verified_worker_to_one_host_step(tracked, monkeypatch, tmp_path, case):
         hosts.append(host)
         exchange(tmp_path / "worker", host, lambda: case != "worker_denied", case == "lost")
         assert children[uid].poll() == 0 and not isolation.cleanup_pending(uid)
-        raw = _MOCK_PLAN
-        if case == "self_approved":
-            raw = raw[:-1] + b',"approved":true}'
-        batch = executor.propose(host, clock, raw)
+        batch = executor.propose(host, clock)
         if case == "tampered":
             batch.calls[0].arguments["step"] = "altered"
         return batch
@@ -1841,10 +1868,15 @@ def test_verified_worker_to_one_host_step(tracked, monkeypatch, tmp_path, case):
         assert app.stop(timeout=5)
     host, = hosts
     expected = {"worker_denied": "DENIED", "lost": "UNKNOWN"}.get(case, "CONFIRMED")
+    if case in _FINAL_FAULTS:
+        expected = "UNKNOWN"
+        assert ai.chat.call_count == host.grants == 1
     assert host.outcome() == expected
-    assert (executor.plan is None) == (expected != "CONFIRMED" or case == "self_approved")
+    assert host.confirmed_plan == (_MOCK_PLAN if expected == "CONFIRMED" else None)
+    assert (executor.plan is None) == (expected != "CONFIRMED")
+    assert children[ticket.request_id].poll() == 0 and not isolation.cleanup_pending(ticket.request_id)
     assert list(children) == [ticket.request_id]
-    if case in ("worker_denied", "lost", "tampered", "self_approved"):
+    if case in ("worker_denied", "lost", "tampered", *_FINAL_FAULTS):
         approval.assert_not_called()
     else:
         approval.assert_called_once_with("ai", "fixture_marker", {"step": "mark"})
@@ -1853,7 +1885,7 @@ def test_verified_worker_to_one_host_step(tracked, monkeypatch, tmp_path, case):
     if case == "approved":
         assert (reply, outcome.status, outcome.reason) == ("marked", "success", "ok")
     else:
-        assert reply is None and outcome.reason == "denied"
+        assert reply is None and outcome.reason == ("deadline" if case == "late" else "denied")
         assert outcome.status == ("partial" if case == "replay" else "failed")
 
 
