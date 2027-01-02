@@ -2483,3 +2483,38 @@ def test_preview_bus_keeps_observed_process_across_listeners_and_retry():
         assert len(seen) == 3
     finally:
         assert bridge.stop()
+
+
+def test_preview_bus_cannot_bypass_bridge_by_recursive_publish():
+    from gideon.core.chain_retention import Denied
+    from gideon.core.event_ingress import EventIngress, Source
+    from gideon.core.ingress_bridge import IngressBridge, Publication
+    from gideon.core.preview_bus import PreviewEventBus
+
+    source, bus = Source(), PreviewEventBus()
+    signal = ProcessSignal.PROCESS_STARTED
+    ingress = EventIngress(source, ProcessSignal, clock=lambda: 1, capacity=2, ttl_ns=5)
+    bridge = IngressBridge(ingress, bus)
+    seen = []
+
+    def reenter(event):
+        seen.append(event.data["process"])
+        bus.unsubscribe(signal, reenter)  # Bound the reproduction to one nested call.
+        bus.publish(Event(signal, {"process": "unclaimed.exe"}))
+
+    bus.subscribe(signal, reenter)
+    bus.subscribe_all(lambda event: seen.append(event.data["process"]))
+    try:
+        key = ingress.prepare(source, signal, "ProcessWatcher", {"process": "first.exe"})
+        with pytest.raises(Denied, match="busy"):
+            bridge.forward(source, key)
+        receipt = bridge.receipt(source, key)
+        assert receipt.publication is Publication.UNKNOWN
+        assert bridge.forward(source, key) == receipt.receive_id
+        assert seen == ["first.exe"]
+        fresh = ingress.prepare(source, signal, "ProcessWatcher", {"process": "next.exe"})
+        bridge.forward(source, fresh)
+        assert seen == ["first.exe", "next.exe"]
+        assert bridge.receipt(source, fresh).publication is Publication.PUBLISHED
+    finally:
+        assert bridge.stop()
