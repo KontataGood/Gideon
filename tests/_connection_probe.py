@@ -1,6 +1,7 @@
 """Test only. Separate loopback client, private control pipe, optional fixed synthetic GET."""
 import os
 import select
+from secrets import token_bytes
 import socket
 import struct
 import sys
@@ -34,7 +35,23 @@ def _byte(control):
     return control.recv_bytes(1)
 
 
-def _client(port, control):
+# Only operation in v1: list synthetic tags. Network order, server first.
+_BINDING = struct.Struct("!BB16s16s4sH4sH")
+
+
+def _binding(request, nonce, pair):
+    (server, port), (client, local_port) = pair
+    return _BINDING.pack(1, 1, request, nonce, socket.inet_aton(server), port,
+                         socket.inet_aton(client), local_port)
+
+
+def _read_binding(control):
+    if not control.poll(5):
+        raise TimeoutError
+    return control.recv_bytes(_BINDING.size + 1)
+
+
+def _client(port, control, request):
     with control, ExitStack() as stack:
         def connect():
             client = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
@@ -50,8 +67,18 @@ def _client(port, control):
 
         deadline = monotonic() + 60  # One test budget, including setup.
         original = connect()
-        attempt = _attempt(original, announce(original))
+        observed = announce(original)
+        attempt = _attempt(original, observed)
         command = _byte(control)
+        if request is not None:
+            if command != b"g":
+                raise ValueError("Missing binding request")
+            binding = _binding(request, token_bytes(16), observed)
+            control.send_bytes(b"?" + binding)
+            grant = _read_binding(control)
+            decision = b"y" if grant == b"+" + binding else b"n"
+            _sdk_get(port, original, attempt, decision, control, deadline)
+            return
         http = command == b"h"
         if http:
             command = _byte(control)
@@ -87,7 +114,7 @@ def _endpoint(control):
 
 
 @contextmanager
-def _session(*, watchdog=False):
+def _session(*, watchdog=False, request=None):
     ctx = get_context("spawn")
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind((_LOCAL, 0))
@@ -95,7 +122,7 @@ def _session(*, watchdog=False):
         listener.settimeout(8)
         parent, remote = ctx.Pipe()
         with parent, remote:
-            child = ctx.Process(target=_client, args=(listener.getsockname()[1], remote))
+            child = ctx.Process(target=_client, args=(listener.getsockname()[1], remote, request))
             child.start()
             try:
                 remote.close()
@@ -436,3 +463,27 @@ def observe_watchdog(mode):
             pass  # Abrupt process exit can reset TCP.
         assert not select.select([listener], [], [], 0)[0]
         return stop - start, elapsed, stage
+
+
+
+def observe_bound_get(fault):
+    """Single-use grant on the private pipe, with optional post-check corruption."""
+    request = token_bytes(16)
+    with _session(request=request) as (conn, pair, listener, control, _), owner_check(conn) as check:
+        control.send_bytes(b"g")
+        offer = _read_binding(control)
+        if len(offer) != _BINDING.size + 1:
+            raise ValueError("Wrong offer size")
+        nonce = _BINDING.unpack(offer[1:])[3]
+        binding = _binding(request, nonce, (conn.getsockname(), conn.getpeername()))
+        if offer != b"?" + binding or not consistent(conn, pair, check):
+            raise ValueError("Unverified offer")
+        grant = bytearray(b"+" + binding)
+        if fault == "short":
+            grant.pop()
+        elif fault:
+            # Prefix, version, operation, request, instance, server and client.
+            offset = {"operation": 2, "request": 3, "instance": 19, "peer": -1}[fault]
+            grant[offset] ^= 1
+        control.send_bytes(bytes(grant))
+        return _exchange(conn, listener, control, b"n" if fault else b"s", "ok")
