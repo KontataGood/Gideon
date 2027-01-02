@@ -2395,3 +2395,59 @@ def test_batch_undo_never_replaces_a_later_edit(monkeypatch, during_cas):
     with pytest.raises(RevisionConflict):
         applied.undo()
     assert repo.snapshot() == PreviewSnapshot(2, entries(4))
+
+
+def test_toggle_review_exact_selection_one_commit_and_undo():
+    from gideon.core.toggle_review import review_toggles
+
+    seed = encode_preview_set((
+        PreviewEntry("a", ProcessStartedPreview("A", "demo", True)),
+        PreviewEntry("b", ProcessStartedPreview("B", "demo", False)),
+        PreviewEntry("c", ProcessStartedPreview("C", "demo", True)),
+    ))
+    repo = PreviewRepository(seed)
+    base = repo.snapshot()
+    event = Event(ProcessSignal.PROCESS_STARTED, {"process": "demo"})
+    changes = (SetEnabled("b", True), SetEnabled("a", False))
+    review = review_toggles(repo, changes, event, selected=base)
+    assert (review.before.matched_ids, review.after.matched_ids) == (("a", "c"), ("b", "c"))
+    for wrong in (changes[:1], changes[::-1], (SetEnabled("b", 1), changes[1])):
+        with pytest.raises(ValueError):
+            review.confirm(wrong)
+        assert repo.snapshot() is base
+    applied = review.confirm(changes)
+    assert applied.snapshot.revision == 1 and review.cancel() is False
+    assert evaluate_current(repo, applied.snapshot, event).matched_ids == review.after.matched_ids
+    with pytest.raises(RevisionConflict):
+        review.confirm(changes)
+    restored = applied.undo()
+    assert restored.revision == 2 and repo.export_current(restored) == seed
+
+
+def test_toggle_review_cancel_foreign_invalid_and_stale():
+    from gideon.core.toggle_review import review_toggles
+
+    seed = encode_preview_set(entries(2))
+    repo = PreviewRepository(seed)
+    base = repo.snapshot()
+    changes = (SetEnabled("item-0", True), SetEnabled("item-1", True))
+    event = Event(ProcessSignal.PROCESS_STARTED, {"process": "demo.exe"})
+    with pytest.raises(RevisionConflict):
+        review_toggles(repo, changes, event, selected=PreviewRepository(seed).snapshot())
+    for bad in ((), changes * 2, (changes[0], changes[0]), (changes[0], SetEnabled("x", True)),
+                (SetEnabled("item-0", False),), (SetEnabled("item-0", 1),)):
+        with pytest.raises(ValueError):
+            review_toggles(repo, bad, event, selected=base)
+    with pytest.raises(ValueError):
+        review_toggles(repo, changes, None, selected=base)
+    cancelled = review_toggles(repo, changes, event, selected=base)
+    assert cancelled.cancel() and not cancelled.cancel()
+    with pytest.raises(RevisionConflict):
+        cancelled.confirm(changes)
+    assert repo.snapshot() is base
+    stale = review_toggles(repo, changes, event, selected=base)
+    winner = repo.edit_selected(changes[0], selected=base)
+    with pytest.raises(RevisionConflict):
+        stale.confirm(changes)
+    assert repo.snapshot() is winner
+    assert evaluate_current(repo, winner, event).matched_ids == ("item-0",)
